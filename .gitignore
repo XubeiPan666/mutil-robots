@@ -191,3 +191,6 @@ visualizations
 *.pth
 *.zip
 release-export/
+
+# Local R1/GPT review traces, images and videos
+/r1_gpt6_runs/

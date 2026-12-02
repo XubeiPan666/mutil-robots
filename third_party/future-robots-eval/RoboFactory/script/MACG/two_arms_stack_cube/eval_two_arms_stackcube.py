@@ -425,7 +425,7 @@ def get_unified_model_answer(example):
     return result
 
 
-def main(args: Args):
+def main(args: Args, hybrid=None, waypoint_budget=None):
     np.set_printoptions(suppress=True, precision=5)
     verbose = not args.quiet
 
@@ -583,7 +583,11 @@ def main(args: Args):
     start_time = time.time()
 
     cnt = 0
+    consumed = 0
+    active_phase = initial_phase
     while True:
+        if waypoint_budget is not None and consumed >= waypoint_budget:
+            break
         if verbose:
             print("Iteration:", cnt)
         cnt += 1
@@ -599,6 +603,15 @@ def main(args: Args):
 
         infer_result = get_unified_model_answer(unified_example)
         action_array = np.asarray(infer_result['actions'])
+        if hybrid is not None:
+            if action_array.shape != (50, 16):
+                raise ValueError(f"Unexpected R1 chunk {action_array.shape}")
+            remaining = waypoint_budget - consumed
+            if hybrid.stage not in ("schedule", "baseline", "observe"):
+                remaining = min(remaining, 50 - consumed % 50)
+            action_array = hybrid.select(
+                planner, unified_example, action_array, active_phase, phase_instructions_dict, remaining
+            )
         if action_array.ndim == 1:
             action_array = action_array.reshape(1, -1)
         if action_array.shape[1] >= 16:
@@ -607,7 +620,7 @@ def main(args: Args):
             raise AssertionError(f"Expected at least 16 dims, got {action_array.shape}")
 
         horizon = min(50, action_array.shape[0])
-        for i in range(50):
+        for i in range(horizon):
             now_action16 = action_array[i]
 
             now0 = now_action16[:8]
@@ -630,9 +643,10 @@ def main(args: Args):
                 times0, pos0, v0, a0, dur0 = planner.planner[0].TOPP(path0, 0.05, verbose=True)
             except Exception as e:
                 print(f"Planner error (agent 0): {e}")
-                action_now0 = np.hstack([now0[:-1], now0[-1]])
-                action_dict['panda-0'].append(action_now0)
-                action_step_dict['panda-0'].append(1)
+                if hybrid is None:
+                    action_now0 = np.hstack([now0[:-1], now0[-1]])
+                    action_dict['panda-0'].append(action_now0)
+                    action_step_dict['panda-0'].append(1)
                 pos0 = np.empty((0, 7))
 
             path1 = np.vstack((current_qpos_1, now1[:-1]))
@@ -640,9 +654,10 @@ def main(args: Args):
                 times1, pos1, v1, a1, dur1 = planner.planner[1].TOPP(path1, 0.05, verbose=True)
             except Exception as e:
                 print(f"Planner error (agent 1): {e}")
-                action_now1 = np.hstack([now1[:-1], now1[-1]])
-                action_dict['panda-1'].append(action_now1)
-                action_step_dict['panda-1'].append(1)
+                if hybrid is None:
+                    action_now1 = np.hstack([now1[:-1], now1[-1]])
+                    action_dict['panda-1'].append(action_now1)
+                    action_step_dict['panda-1'].append(1)
                 pos1 = np.empty((0, 7))
 
             n_step0 = pos0.shape[0] if isinstance(pos0, np.ndarray) else 0
@@ -669,7 +684,9 @@ def main(args: Args):
                     action_dict['panda-1'].append(true_action1)
 
         start_idx = [0, 0]
-        for i in range(50):
+        episode_ended = False
+        sim_steps = 0
+        for i in range(horizon):
             max_step = max(action_step_dict['panda-0'][i], 
                           action_step_dict['panda-1'][i])
             for j in range(max_step):
@@ -679,20 +696,36 @@ def main(args: Args):
                 true_action['panda-0'] = action_dict['panda-0'][start_idx[0] + now_step0]
                 true_action['panda-1'] = action_dict['panda-1'][start_idx[1] + now_step1]
                 observation, reward, terminated, truncated, info = env.step(true_action)
+                sim_steps += 1
                 sample_progress(progress_tracker, info, observation)
                 if verbose and args.render_mode == "human":
                     env.render_human()
+                if hybrid is not None and (_to_bool_flag(terminated) or _to_bool_flag(truncated)):
+                    episode_ended = True
+                    break
             if verbose:
                 print(true_action)
                 print("max_step", max_step)
 
             start_idx[0] += action_step_dict['panda-0'][i]
             start_idx[1] += action_step_dict['panda-1'][i]
+            if episode_ended:
+                break
 
         last0 = action_dict['panda-0'][start_idx[0] - 1]
         last1 = action_dict['panda-1'][start_idx[1] - 1]
         
-        if phase_detector is not None:
+        if hybrid is not None:
+            last0, last1 = true_action["panda-0"], true_action["panda-1"]
+            hybrid.record_execution(i + 1, sim_steps, episode_ended, last0, last1)
+        previous_count = consumed
+        consumed += i + 1
+        if hybrid is not None and hybrid.stage == "schedule":
+            prompt_phase = hybrid.next_phase
+        elif hybrid is not None and consumed // 50 == previous_count // 50:
+            # Keep the official phase observation cadence across short prefixes.
+            prompt_phase = active_phase
+        elif phase_detector is not None:
             obs_qpos_0 = observation['agent']['panda-0']['qpos'].squeeze(0).numpy()
             obs_qpos_1 = observation['agent']['panda-1']['qpos'].squeeze(0).numpy()
             prompt_phase = phase_detector.update(
@@ -701,7 +734,8 @@ def main(args: Args):
                 grasp_info=info,
             )
         else:
-            prompt_phase = get_phase_for_step(cnt, phase_schedule)
+            prompt_phase = get_phase_for_step(cnt if hybrid is None else consumed // 50, phase_schedule)
+        active_phase = prompt_phase
         next_prompt = build_prompt_for_phase(prompt_phase, phase_instructions_dict)
         if verbose:
             print(f"Step {cnt}, Phase {prompt_phase}: {next_prompt}")
@@ -719,42 +753,44 @@ def main(args: Args):
             env.render()
         success_flag = _to_bool_flag(info.get('success', False))
         try:
-            success_flag = success_flag or _to_bool_flag(terminated)
+            if hybrid is None:
+                success_flag = success_flag or _to_bool_flag(terminated)
         except Exception:
             pass
         if success_flag:
-            emit_metrics_line(
-                finalize_episode_metrics(
-                    progress_tracker,
-                    task_success=True,
-                    seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
-                    env_id=env_id,
-                    status=args.status,
-                    phase_config=args.phase_config,
-                    policy_steps=cnt,
-                )
+            metrics = finalize_episode_metrics(
+                progress_tracker,
+                task_success=True,
+                seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
+                env_id=env_id,
+                status=args.status,
+                phase_config=args.phase_config,
+                policy_steps=cnt,
             )
+            emit_metrics_line(metrics)
             env.close()
             if record_dir:
                 print(f"Saving video to {record_dir}")
             print("success")
-            return
+            return metrics
+        if episode_ended:
+            break
 
-    emit_metrics_line(
-        finalize_episode_metrics(
-            progress_tracker,
-            task_success=False,
-            seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
-            env_id=env_id,
-            status=args.status,
-            phase_config=args.phase_config,
-            policy_steps=cnt if "cnt" in locals() else None,
-        )
+    metrics = finalize_episode_metrics(
+        progress_tracker,
+        task_success=False,
+        seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
+        env_id=env_id,
+        status=args.status,
+        phase_config=args.phase_config,
+        policy_steps=cnt if "cnt" in locals() else None,
     )
+    emit_metrics_line(metrics)
     env.close()
     if record_dir:
         print(f"Saving video to {record_dir}")
     print("failed")
+    return metrics
 
 
 if __name__ == "__main__":

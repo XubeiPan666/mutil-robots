@@ -1,0 +1,224 @@
+"""Offline contract checks. No credentials, weights, network service or GPU required."""
+
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from r1_gpt6 import R1_CONFIG
+from r1_gpt6.controller import ARMS, CAMERAS, Coordinator, apply_decision
+from r1_gpt6.kinematics import RobotArm
+from r1_gpt6.reviewer import CodexReviewer, MODEL, EFFORT, decision_schema
+from r1_gpt6.rollout import R1Client
+from r1_gpt6.serve import create_app
+
+
+def scene():
+    data = {key: np.full((12, 16, 3), i * 50, dtype=np.uint8) for i, key in enumerate(CAMERAS)}
+    for i in range(2):
+        data[f"joint_position_agent{i}"] = np.arange(7) / 10
+        data[f"gripper_position_agent{i}"] = 1.0
+    data["task"] = "Pick. | Wait."
+    return data
+
+
+def candidate():
+    return np.tile(np.arange(16, dtype=float) / 100, (50, 1))
+
+
+class FakeArm:
+    def __init__(self, planner=None, agent=None):
+        self.q = np.zeros(9)
+        self.measured = np.eye(4)
+
+    def preview(self, rows):
+        return [dict(position=row[:3].tolist(), quaternion_wxyz=[1, 0, 0, 0], gripper_closed=False) for row in rows]
+
+    def solve(self, target, reference):
+        return np.r_[target["position"], reference[3:]]
+
+
+def answer(req):
+    return dict(
+        request_id=req["request_id"],
+        next_phase=req["current_phase"],
+        mode="edit",
+        steps=min(2, req["prefix_cap"]),
+        reason="The two proposed grasps conflict.",
+        arm_behavior={"left": "correct", "right": "hold"},
+        edit={k: dict(delta_position=[0.02, 0, 0], delta_rotation_vector=[0, 0, 0], gripper="keep") for k in ARMS},
+        target={k: dict(position=[0, 0.02, 0], quaternion_wxyz=[1, 0, 0, 0], gripper_closed=True) for k in ARMS},
+        assessment=dict(
+            task_progress=dict(verified_completed=[], currently_attempting="pick cube", remaining=["stack"]),
+            current_subgoal="Pick one cube.",
+            expected_next_intent="Separate the arms.",
+            predicted_next_intent="Both approach the same object.",
+            intent_status="misaligned",
+            intent_evidence="The endpoints converge.",
+            execution_evidence="Grasp has not been verified.",
+            execution_status="not_started" if req["step_id"] == 0 else "uncertain",
+        ),
+    )
+
+
+class Review:
+    def review(self, req, images):
+        assert set(CAMERAS).issubset(images)
+        if req["step_id"]:
+            assert all("previous_" + key in images for key in CAMERAS)
+        self.req = req
+        self.reply = answer(req)
+        if req["stage"] == "schedule":
+            self.reply.update(mode="eef", next_phase=2)
+        return self.reply
+
+
+@pytest.mark.parametrize("stage", ["baseline", "prefix", "observe", "correct", "schedule"])
+def test_composed_r1_http_review_and_actions(stage, tmp_path):
+    # Use real Flask route, serialization and input/response code with a deterministic policy.
+    class Policy:
+        def infer(self, data, *, noise):
+            expected = np.random.default_rng([1000, index]).standard_normal((50, 64), dtype=np.float32)
+            np.testing.assert_array_equal(noise, expected)
+            assert data["prompt"] == "Pick. | Wait."
+            np.testing.assert_array_equal(data["image_agent1"], scene()["image_agent1"])
+            return {"actions": candidate()}
+
+    http = create_app(Policy(), "fixture").test_client()
+
+    class Session:
+        def get(self, url, **kwargs):
+            return self.response(http.get("/health"))
+
+        def post(self, url, json, **kwargs):
+            return self.response(http.post("/r1/propose", json=json))
+
+        def response(self, result):
+            assert result.status_code == 200
+            return SimpleNamespace(raise_for_status=lambda: None, json=result.get_json)
+
+    client = R1Client("http://127.0.0.1")
+    client.session = Session()
+    assert client.health_check()["config"] == R1_CONFIG
+    review = Review()
+    control = Coordinator(stage, review, tmp_path, 5, "indomain", 1000, FakeArm)
+    planner = SimpleNamespace(planner=[0, 1], env_agent=[0, 1])
+    for index in range(2):
+        actions = np.asarray(client.infer(scene())["actions"])
+        selected = control.select(planner, scene(), actions, 1, {1: "pick", 2: "place"})
+        if stage in ("observe", "baseline"):
+            np.testing.assert_array_equal(selected, actions)
+        elif stage == "prefix":
+            np.testing.assert_array_equal(selected, actions[:5])
+        else:
+            assert selected.shape == (2, 16)
+            np.testing.assert_allclose(selected[:, 8:15], 0)
+            np.testing.assert_allclose(selected[:, 15], 1)
+            if stage == "correct":
+                np.testing.assert_allclose(selected[:, 0], [0.01, 0.02])
+                np.testing.assert_array_equal(selected[:, 7], actions[:2, 7])
+            else:
+                assert control.next_phase == 2
+                np.testing.assert_allclose(selected[:, 1], 0.02)
+                np.testing.assert_allclose(selected[:, 7], -1)
+        if stage not in ("baseline", "prefix"):
+            path = tmp_path / f"decision_{index:04d}"
+            np.testing.assert_array_equal(np.load(path / "selected.npy"), selected)
+            assert (path / "global_image.png").is_file()
+    if stage == "correct":
+        for mutation in (dict(request_id="stale"), dict(next_phase=2), dict(steps=6)):
+            with pytest.raises(ValueError):
+                apply_decision(review.req, {**review.reply, **mutation}, actions, [FakeArm(), FakeArm()])
+        bad = deepcopy(review.reply)
+        bad["edit"]["left"]["delta_position"] = [0.06, 0, 0]
+        with pytest.raises(ValueError, match="5 cm"):
+            apply_decision(review.req, bad, actions, [FakeArm(), FakeArm()])
+        bad = deepcopy(review.reply)
+        bad["assessment"]["intent_status"] = "aligned"
+        with pytest.raises(ValueError, match="Takeover"):
+            apply_decision(review.req, bad, actions, [FakeArm(), FakeArm()])
+
+
+def test_world_fk_ik_roundtrip():
+    base = SimpleNamespace(p=np.array([1.0, 0.5, 0]), q=np.array([0.0, 0, 0, 1]))
+
+    class Pin:
+        def compute_forward_kinematics(self, q):
+            self.q = q
+
+        def get_link_pose(self, index):
+            xyzw = Rotation.from_rotvec(self.q[3:6]).as_quat()
+            return np.r_[self.q[:3], xyzw[[3, 0, 1, 2]]]
+
+    arm = RobotArm(
+        SimpleNamespace(pinocchio_model=Pin(), move_group_link_id=0, joint_limits=[[-3, 3]] * 9),
+        SimpleNamespace(
+            robot=SimpleNamespace(get_qpos=lambda: np.zeros((1, 9)), pose=base), tcp=SimpleNamespace(pose=base)
+        ),
+    )
+    goal = dict(position=[1.02, 0.5, 0], quaternion_wxyz=base.q)
+    joints = arm.solve(goal, np.zeros(7))
+    np.testing.assert_allclose(joints[:3], [-0.02, 0, 0], atol=1e-5)
+
+
+def test_codex_multimodal_protocol(tmp_path):
+    class Rpc:
+        def __init__(self, argv, cwd):
+            self.events = iter(
+                [
+                    {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "{}"}}},
+                    {"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}},
+                ]
+            )
+
+        def request(self, method, params, timeout):
+            if method == "thread/start":
+                assert params["allowProviderModelFallback"] is False
+                return dict(model=MODEL, modelProvider="openai", reasoningEffort=EFFORT, thread=dict(id="thread"))
+            if method == "account/read":
+                return {"account": {"type": "chatgpt"}}
+            if method == "turn/start":
+                assert params["input"][-1]["url"].startswith("data:image/png;base64,")
+                assert params["outputSchema"] == decision_schema(req)
+                return {"turn": {"id": "turn"}}
+
+        def notify(self, *args):
+            pass
+
+        def next_message(self, timeout):
+            return next(self.events)
+
+        def close(self):
+            pass
+
+    req = dict(stage="observe", request_id="id", prefix_cap=5, phases={1: "pick"}, current_phase=1)
+    reviewer = CodexReviewer(tmp_path, factory=Rpc)
+    assert reviewer.review(req, {"global_image": b"png"}) == {}
+    reviewer.close()
+
+
+def test_checkpoint_only_deployment_uses_r1_transforms_and_its_own_stats(tmp_path):
+    from r1_gpt6.serve import deployment_config
+    from openpi.policies.intent_ar_policy import JoinOutputs, PairInputs
+    from openpi.training.config_utils import without_augmentation
+
+    folder = tmp_path / "assets" / "paper6_5015188"
+    folder.mkdir(parents=True)
+    (tmp_path / "params").mkdir()
+    fields = {k: [0.0] * 32 for k in ("mean", "std", "q01", "q99")}
+    stats = {"actions": fields.copy(), "state": fields.copy()}
+    path = folder / "norm_stats.json"
+    path.write_text(json.dumps({"norm_stats": stats}), encoding="utf8")
+    cfg = without_augmentation(deployment_config(tmp_path))
+    assert cfg.name == R1_CONFIG and not cfg.model.communicate and not cfg.model.random_order
+    assert cfg.data.assets.asset_id == folder.name
+    group = cfg.data.data_transforms(cfg.model)
+    assert any(isinstance(t, PairInputs) for t in group.inputs)
+    assert any(isinstance(t, JoinOutputs) for t in group.outputs)
+    stats["actions"]["q99"] = [1.0] * 16 + [0.0] * 16
+    path.write_text(json.dumps({"norm_stats": stats}), encoding="utf8")
+    with pytest.raises(ValueError, match="single-arm"):
+        deployment_config(tmp_path)

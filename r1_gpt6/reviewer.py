@@ -1,0 +1,140 @@
+"""A personal Codex subscription serves one multimodal reviewer per episode."""
+
+import base64
+from io import BytesIO
+import json
+from pathlib import Path
+import shutil
+import time
+
+from PIL import Image
+
+from .upstream.gate_assessment import GATE_INSTRUCTION
+from .upstream.schema import response_schema
+from .upstream.transport import StdioAppServer
+
+MODEL = "gpt-6-astra"
+EFFORT = "xhigh"
+INSTRUCTIONS = (
+    GATE_INSTRUCTION
+    + """
+Review the two R1 proposals as a pair. Left means panda-0 and right means panda-1
+(the labels do not describe their location in an image). All TCP coordinates
+use the same simulation world frame, metres and wxyz. Joint targets are absolute
+radians. Negative gripper command closes, positive opens. Use only supplied
+RGB images, measurements, instructions and proposal. Do not use tools.
+For student use follow/follow. For edit/eef label each arm follow, hold or
+correct. Hold freezes its measured joints and keeps its gripper command.
+For corrected arms use world-frame offsets (edit) or a nearby absolute TCP
+target (eef); max 0.05 m, 0.35 rad. Return valid JSON only. Use zero offsets,
+keep and a unit quaternion for unused fields. Select next_phase for the next
+proposal only; outside schedule mode it must equal current_phase. In observe
+mode report the decision you would make, without controlling execution.
+"""
+)
+
+
+def decision_schema(request):
+    schema = response_schema(request["request_id"])
+    fields = schema["properties"]
+    fields["mode"]["enum"] = ["student", "edit", "eef"]
+    behavior = {"type": "string", "enum": ["follow", "hold", "correct"]}
+    fields["arm_behavior"] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["left", "right"],
+        "properties": {"left": behavior, "right": behavior},
+    }
+    phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
+    fields["next_phase"] = {"type": "integer", "enum": phases}
+    fields["steps"]["maximum"] = request["prefix_cap"]
+    schema["required"] = list(fields)
+    return schema
+
+
+def png(image):
+    output = BytesIO()
+    Image.fromarray(image).convert("RGB").save(output, format="PNG")
+    return output.getvalue()
+
+
+class CodexReviewer:
+    def __init__(self, directory, timeout=300, factory=StdioAppServer):
+        self.cwd = Path(directory).resolve()
+        self.timeout = timeout
+        self.rpc = factory([shutil.which("codex") or "codex", "app-server", "--stdio"], self.cwd)
+        try:
+            self.rpc.request(
+                "initialize",
+                dict(clientInfo=dict(name="r1-review", version="1"), capabilities=dict(experimentalApi=True)),
+                timeout,
+            )
+            self.rpc.notify("initialized", {})
+            account = self.rpc.request("account/read", {"refreshToken": False}, timeout)
+            if (account.get("account") or {}).get("type") != "chatgpt":
+                raise RuntimeError("Use a personal ChatGPT login in the local Codex CLI.")
+            result = self.rpc.request(
+                "thread/start",
+                dict(
+                    cwd=str(self.cwd),
+                    model=MODEL,
+                    modelProvider="openai",
+                    config=dict(model_reasoning_effort=EFFORT),
+                    ephemeral=True,
+                    sandbox="read-only",
+                    approvalPolicy="never",
+                    allowProviderModelFallback=False,
+                    developerInstructions=INSTRUCTIONS,
+                ),
+                timeout,
+            )
+            if (result.get("model"), result.get("modelProvider"), result.get("reasoningEffort")) != (
+                MODEL,
+                "openai",
+                EFFORT,
+            ):
+                raise RuntimeError(
+                    "Unexpected Codex model or effort: " + str((result.get("model"), result.get("reasoningEffort")))
+                )
+            self.thread = result["thread"]["id"]
+        except BaseException:
+            self.close()
+            raise
+
+    def review(self, request, images):
+        content = [{"type": "text", "text": json.dumps(request, allow_nan=False)}]
+        for label, data in images.items():
+            content.append({"type": "text", "text": label})
+            content.append({"type": "image", "url": "data:image/png;base64," + base64.b64encode(data).decode("ascii")})
+        start = self.rpc.request(
+            "turn/start",
+            dict(
+                threadId=self.thread, model=MODEL, effort=EFFORT, input=content, outputSchema=decision_schema(request)
+            ),
+            self.timeout,
+        )
+        turn = start["turn"]["id"]
+        deadline = time.monotonic() + self.timeout
+        answer = None
+        while True:
+            msg = self.rpc.next_message(max(0, deadline - time.monotonic()))
+            method, params = msg.get("method"), msg.get("params", {})
+            if "id" in msg:
+                raise RuntimeError("Reviewer requested unsupported client interaction: " + str(method))
+            if params.get("threadId", self.thread) != self.thread or params.get("turnId", turn) != turn:
+                continue
+            if method == "model/rerouted":
+                raise RuntimeError("Codex rerouted the requested reviewer model")
+            if method in ("item/started", "item/completed"):
+                item = params["item"]
+                if item["type"] not in ("userMessage", "reasoning", "agentMessage"):
+                    raise RuntimeError("Unexpected reviewer operation: " + item["type"])
+                if method == "item/completed" and item["type"] == "agentMessage":
+                    answer = item["text"]
+            if method == "turn/completed" and params["turn"]["id"] == turn:
+                if params["turn"]["status"] != "completed" or not answer:
+                    raise RuntimeError("Codex review failed: " + str(params["turn"].get("error")))
+                return json.loads(answer)
+
+    def close(self):
+        self.rpc.close()

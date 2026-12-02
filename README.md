@@ -1,3 +1,5 @@
+[R1 + GPT-6 coordination experiments](r1_gpt6/README.md)
+
 [![Future — Evolving Machines Lab. Compositional robot intelligence.](docs/media/future-eml-banner.svg)](https://zhangzaibin.github.io/evolving-machines/)
 
 <p align="center">
