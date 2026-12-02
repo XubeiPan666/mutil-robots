@@ -31,8 +31,9 @@ def apply_decision(req, decision, candidate, arms):
         raise ValueError("Invalid phase selection")
     if mode not in ("student", "edit", "eef") or set(behaviors) != set(ARMS):
         raise ValueError("Invalid paired action decision")
-    if type(n) is not int or not 1 <= n <= req["prefix_cap"] or (mode != "student" and n > 5):
-        raise ValueError("Invalid prefix length")
+    cap = min(15 if mode == "student" else 5, len(candidate), req["remaining_waypoints"])
+    if type(n) is not int or not 1 <= n <= cap:
+        raise ValueError(f"Invalid review mode={mode} steps={n!r} effective_limit={cap}")
     if any(b not in ("follow", "hold", "correct") for b in behaviors.values()):
         raise ValueError("Unknown arm behavior")
     if (mode == "student") != all(b == "follow" for b in behaviors.values()):
@@ -66,7 +67,7 @@ def apply_decision(req, decision, candidate, arms):
             joint[:] = arm.solve(local["target"], arm.q[:7])
             grip[:] = -1 if local["target"]["gripper_closed"] else 1
     if stage == "observe":
-        return candidate, req["current_phase"]
+        return candidate[:req["remaining_waypoints"]], req["current_phase"]
     return output, phase
 
 
@@ -84,7 +85,8 @@ class Coordinator:
         self.index = 0
         self.next_phase = None
 
-    def select(self, planner, example, candidate, phase, phases, remaining=1500):
+    def select(self, planner, example, candidate, phase, phases, remaining=1500, *,
+               sim_step=0, max_sim_steps=4000, control_freq=20):
         candidate = np.asarray(candidate)
         if candidate.shape != (50, 16) or not np.isfinite(candidate).all():
             raise ValueError("Expected a finite absolute R1 action chunk (50, 16)")
@@ -95,8 +97,8 @@ class Coordinator:
         folder = self.directory / f"decision_{self.index:04d}"
         folder.mkdir()
         arms = [self.arm_factory(planner.planner[i], planner.env_agent[i]) for i in range(2)]
-        candidate = candidate[:remaining]
-        h = min(self.prefix, len(candidate))
+        h = min(15, remaining, len(candidate))
+        left, right = example["task"].split("|", 1)
         request = dict(
             request_id=uuid.uuid4().hex,
             step_id=self.index,
@@ -108,6 +110,15 @@ class Coordinator:
             phases=phases,
             prompt=example["task"],
             prefix_cap=h,
+            remaining_waypoints=remaining,
+            step_limits={"student": h, "edit": min(5, h), "eef": min(5, h)},
+            arm_ids={"left": "panda-0", "right": "panda-1"},
+            instructions={"left": left.strip(), "right": right.strip()},
+            sim_step=sim_step,
+            max_sim_steps=max_sim_steps,
+            remaining_sim_steps=max_sim_steps - sim_step,
+            control_dt=1 / control_freq,
+            sim_time_s=sim_step / control_freq,
             previous=self.previous,
             current_state={},
             previous_gripper_command={},
@@ -118,16 +129,14 @@ class Coordinator:
             request["current_state"][name] = arms[i].q.tolist()
             request["previous_gripper_command"][name] = float(example[f"gripper_position_agent{i}"])
             request["current_eef"][name] = pose(arms[i].measured)
-            # Observe executes all 50; the teacher can inspect the entire deployed trajectory.
-            length = len(candidate) if self.stage == "observe" else h
-            request["student_eef_trajectory"][name] = arms[i].preview(candidate[:length, i * 8 : i * 8 + 8])
+            request["student_eef_trajectory"][name] = arms[i].preview(candidate[:, i * 8 : i * 8 + 8])
         images = {key: png(example[key]) for key in CAMERAS}
         for key, data in images.items():
             (folder / (key + ".png")).write_bytes(data)
         write_json(folder / "request.json", request)
         np.save(folder / "r1.npy", candidate)
         payload = {"previous_" + k: v for k, v in self.previous_images.items()}
-        payload.update(images)
+        payload.update({"current_" + k: v for k, v in images.items()})
         decision = self.reviewer.review(request, payload)
         write_json(folder / "review.json", decision)
         selected, self.next_phase = apply_decision(request, decision, candidate, arms)
@@ -136,7 +145,8 @@ class Coordinator:
             current_state=request["current_state"],
             phase=phase,
             prompt=request["prompt"],
-            selected_grippers=selected[:, [7, 15]].tolist(),
+            current_eef=request["current_eef"],
+            review=decision,
             selected_steps=len(selected),
             source=self.stage,
             review_mode=decision["mode"],
@@ -145,14 +155,18 @@ class Coordinator:
         self.index += 1
         return selected
 
-    def record_execution(self, waypoints, sim_steps, ended, last0, last1):
+    def record_execution(self, waypoints, sim_steps, ended, last0, last1, grippers, success, terminated, truncated):
         if self.previous is None:
             return
         result = dict(
             waypoints_started=waypoints,
             simulation_steps=sim_steps,
             episode_ended=ended,
-            last_command=[np.asarray(last0).tolist(), np.asarray(last1).tolist()],
+            success=success,
+            terminated=terminated,
+            truncated=truncated,
+            executed_gripper_commands=grippers,
+            last_command={"left": np.asarray(last0).tolist(), "right": np.asarray(last1).tolist()},
         )
         write_json(self.directory / f"decision_{self.index - 1:04d}" / "execution.json", result)
         self.previous["execution"] = result

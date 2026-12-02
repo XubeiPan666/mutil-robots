@@ -11,8 +11,16 @@ import pytest
 from r1_gpt6.controller import Coordinator
 
 
-@pytest.mark.parametrize("terminal, expected", [("terminated", True), ("truncated", False)])
-def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch, tmp_path, terminal, expected):
+@pytest.mark.parametrize("terminal, expected, limit, budget, reason", [
+    ("terminated", True, 4000, 50, "success"),
+    ("terminated", False, 4000, 50, "terminated"),
+    ("truncated", False, 4000, 50, "truncated"),
+    ("truncated", True, 7, 50, "success"),
+    ("none", False, 7, 50, "max_sim_steps"),
+    ("none", False, 4000, 2, "max_waypoints"),
+    ("limit", False, 603, 603, "max_sim_steps"),
+])
+def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch, tmp_path, terminal, expected, limit, budget, reason):
     root = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"
     monkeypatch.chdir(root)
     monkeypatch.syspath_prepend(str(root))
@@ -49,12 +57,12 @@ def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch,
         def step(self, actions):
             both_actions.append(actions)
             stop = len(both_actions) == 7
-            assert len(both_actions) <= 7
+            assert len(both_actions) <= (limit if terminal == "limit" else 7)
             return (
                 observation,
                 0,
                 stop and terminal == "terminated",
-                stop and terminal == "truncated",
+                (stop and terminal == "truncated") or len(both_actions) == self.limit,
                 {"success": expected and stop},
             )
 
@@ -62,18 +70,24 @@ def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch,
             self.closed = True
 
     env = Env()
-    stub("gymnasium", make=lambda *args, **kw: env)
+    def make(env_id, **kwargs):
+        env.limit = kwargs["max_episode_steps"]
+        assert env.limit == limit
+        return env
+    stub("gymnasium", make=make)
     stub("sapien")
     stub("mani_skill.envs.sapien_env", BaseEnv=Env)
     stub("utils.wrappers.record", RecordEpisodeMA=lambda env, *a, **k: env)
 
     def topp(path, *args, **kwargs):
-        return None, path[-1:], None, None, None
+        return None, np.repeat(path[-1:], 2, axis=0), None, None, None
 
     plan = SimpleNamespace(agent_num=2, gripper_state=[1, 1], planner=[SimpleNamespace(TOPP=topp)] * 2)
     stub("planner.motionplanner", PandaArmMotionPlanningSolver=lambda *a, **k: plan)
     stub("tasks")
     actions = np.tile(np.arange(16, dtype=float) / 100, (50, 1))
+    actions[:, 7] = np.arange(50)
+    actions[:, 15] = -np.arange(50)
     stub(
         "client",
         OpenPIClient=lambda url: SimpleNamespace(health_check=lambda: {}, infer=lambda example: {"actions": actions}),
@@ -85,16 +99,27 @@ def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch,
     spec.loader.exec_module(mod)
     monkeypatch.setattr(mod, "get_unified_model_input", lambda *a: {})
     coordinator = Coordinator("prefix", None, tmp_path, 5, "indomain", 1000)
+    records = []
+    monkeypatch.setattr(coordinator, "record_execution", lambda *args: records.append(args))
     args = mod.Args(
+        max_steps=budget,
         quiet=True,
         seed=1000,
         render_mode=None,
         record_dir=str(tmp_path),
         phase_config="script/MACG/two_arms_stack_cube/stack_cubes_indomain.yaml",
     )
-    metrics = mod.main(args, hybrid=coordinator, waypoint_budget=50)
-    assert env.closed and len(both_actions) == 7
-    assert metrics["task_success"] is expected and metrics["policy_steps"] == 2
-    for cmd in both_actions:
-        np.testing.assert_array_equal(cmd["panda-0"], actions[0, :8])
-        np.testing.assert_array_equal(cmd["panda-1"], actions[0, 8:])
+    metrics = mod.main(args, hybrid=coordinator, waypoint_budget=budget, max_sim_steps=limit)
+    sim_steps = limit if terminal == "limit" else min(7, 2 * budget)
+    waypoints = (sim_steps + 1) // 2
+    assert env.closed and len(both_actions) == metrics["sim_steps"] == sim_steps
+    assert metrics["end_reason"] == reason
+    assert metrics["policy_waypoints"] == waypoints
+    assert metrics["task_success"] is expected and metrics["policy_steps"] == metrics["r1_predictions"] == (waypoints + 4) // 5
+    assert sum(record[0] for record in records) == waypoints
+    _, _, ended, last0, last1, grippers, success, _, _ = records[-1]
+    assert ended and success is expected
+    for side, uid, last in [("left", "panda-0", last0), ("right", "panda-1", last1)]:
+        sent = [value for record in records for value in record[5][side]]
+        assert sent == [command[uid][-1] for command in both_actions]
+        np.testing.assert_array_equal(last, both_actions[-1][uid])

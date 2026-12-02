@@ -25,6 +25,10 @@ Review the two R1 proposals as a pair. Left means panda-0 and right means panda-
 use the same simulation world frame, metres and wxyz. Joint targets are absolute
 radians. Negative gripper command closes, positive opens. Use only supplied
 RGB images, measurements, instructions and proposal. Do not use tools.
+Review both complete 50-waypoint previews. Choose an integer steps count:
+student 1-15, edit/eef 1-5, always within this request's step_limits for the mode.
+Each waypoint can require several environment control steps. Compare previous_ images
+(before the preceding action) with current_ images (after it).
 For student use follow/follow. For edit/eef label each arm follow, hold or
 correct. Hold freezes its measured joints and keeps its gripper command.
 For corrected arms use world-frame offsets (edit) or a nearby absolute TCP
@@ -54,6 +58,12 @@ def decision_schema(request):
     return schema
 
 
+def review_prompt(request):
+    cap = request["prefix_cap"]
+    return (f"Choose steps this turn: student 1..{cap}, edit/eef 1..{min(5, cap)}.\n"
+            + json.dumps(request, allow_nan=False))
+
+
 def png(image):
     output = BytesIO()
     Image.fromarray(image).convert("RGB").save(output, format="PNG")
@@ -76,7 +86,7 @@ class ApiReviewer:
         self.previous_response_id = None
 
     def review(self, request, images):
-        content = [{"type": "input_text", "text": json.dumps(request, allow_nan=False)}]
+        content = [{"type": "input_text", "text": review_prompt(request)}]
         for label, data in images.items():
             content.append({"type": "input_text", "text": label})
             image_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
@@ -160,7 +170,7 @@ class CodexReviewer:
             raise
 
     def review(self, request, images):
-        content = [{"type": "text", "text": json.dumps(request, allow_nan=False)}]
+        content = [{"type": "text", "text": review_prompt(request)}]
         for label, data in images.items():
             content.append({"type": "text", "text": label})
             content.append({"type": "image", "url": "data:image/png;base64," + base64.b64encode(data).decode("ascii")})

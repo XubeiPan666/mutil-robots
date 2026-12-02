@@ -425,7 +425,7 @@ def get_unified_model_answer(example):
     return result
 
 
-def main(args: Args, hybrid=None, waypoint_budget=None):
+def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     np.set_printoptions(suppress=True, precision=5)
     verbose = not args.quiet
 
@@ -471,6 +471,12 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
     if args.robot_uids is not None:
         env_kwargs["robot_uids"] = tuple(args.robot_uids.split(","))
 
+    if hybrid is not None:
+        if max_sim_steps is None:
+            max_sim_steps = gym.spec(env_id).max_episode_steps
+        env_kwargs["max_episode_steps"] = max_sim_steps
+        if waypoint_budget is None:
+            waypoint_budget = max_sim_steps
     env: BaseEnv = gym.make(env_id, **env_kwargs)
 
     if args.replay_manifest is not None:
@@ -584,16 +590,21 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
 
     cnt = 0
     consumed = 0
+    total_sim_steps = 0
+    success_flag = False
+    end_reason = None
     active_phase = initial_phase
     while True:
         if waypoint_budget is not None and consumed >= waypoint_budget:
+            end_reason = "max_waypoints"
             break
         if verbose:
             print("Iteration:", cnt)
-        cnt += 1
-        if cnt > args.max_steps:
+        if cnt >= args.max_steps:
+            end_reason = "max_predictions"
             break
         if (time.time() - start_time) > args.timeout_s:
+            end_reason = "timeout"
             if verbose:
                 print(f"Timeout reached: {args.timeout_s}s. Failing.")
             break
@@ -601,16 +612,16 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
         action_dict = defaultdict(list)
         action_step_dict = defaultdict(list)
 
+        cnt += 1
         infer_result = get_unified_model_answer(unified_example)
         action_array = np.asarray(infer_result['actions'])
         if hybrid is not None:
             if action_array.shape != (50, 16):
                 raise ValueError(f"Unexpected R1 chunk {action_array.shape}")
             remaining = waypoint_budget - consumed
-            if hybrid.stage not in ("schedule", "baseline", "observe"):
-                remaining = min(remaining, 50 - consumed % 50)
             action_array = hybrid.select(
-                planner, unified_example, action_array, active_phase, phase_instructions_dict, remaining
+                planner, unified_example, action_array, active_phase, phase_instructions_dict, remaining,
+                sim_step=total_sim_steps, max_sim_steps=max_sim_steps, control_freq=env.unwrapped.control_freq,
             )
         if action_array.ndim == 1:
             action_array = action_array.reshape(1, -1)
@@ -686,6 +697,7 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
         start_idx = [0, 0]
         episode_ended = False
         sim_steps = 0
+        grippers = {"left": [], "right": []}
         for i in range(horizon):
             max_step = max(action_step_dict['panda-0'][i], 
                           action_step_dict['panda-1'][i])
@@ -700,9 +712,21 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
                 sample_progress(progress_tracker, info, observation)
                 if verbose and args.render_mode == "human":
                     env.render_human()
-                if hybrid is not None and (_to_bool_flag(terminated) or _to_bool_flag(truncated)):
-                    episode_ended = True
-                    break
+                total_sim_steps += 1
+                if hybrid is not None:
+                    grippers["left"].append(float(true_action["panda-0"][-1]))
+                    grippers["right"].append(float(true_action["panda-1"][-1]))
+                    if _to_bool_flag(info.get("success", False)):
+                        end_reason = "success"
+                    elif _to_bool_flag(terminated):
+                        end_reason = "terminated"
+                    elif total_sim_steps >= max_sim_steps:
+                        end_reason = "max_sim_steps"
+                    elif _to_bool_flag(truncated):
+                        end_reason = "truncated"
+                    if end_reason:
+                        episode_ended = True
+                        break
             if verbose:
                 print(true_action)
                 print("max_step", max_step)
@@ -717,9 +741,17 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
         
         if hybrid is not None:
             last0, last1 = true_action["panda-0"], true_action["panda-1"]
-            hybrid.record_execution(i + 1, sim_steps, episode_ended, last0, last1)
+            episode_ended = episode_ended or consumed + i + 1 >= waypoint_budget
+            hybrid.record_execution(i + 1, sim_steps, episode_ended, last0, last1, grippers,
+                                    _to_bool_flag(info.get("success", False)),
+                                    _to_bool_flag(terminated), _to_bool_flag(truncated))
+            if episode_ended and end_reason is None:
+                end_reason = "max_waypoints"
         previous_count = consumed
         consumed += i + 1
+        if hybrid is not None and episode_ended:
+            success_flag = end_reason == "success"
+            break
         if hybrid is not None and hybrid.stage == "schedule":
             prompt_phase = hybrid.next_phase
         elif hybrid is not None and consumed // 50 == previous_count // 50:
@@ -757,39 +789,26 @@ def main(args: Args, hybrid=None, waypoint_budget=None):
                 success_flag = success_flag or _to_bool_flag(terminated)
         except Exception:
             pass
-        if success_flag:
-            metrics = finalize_episode_metrics(
-                progress_tracker,
-                task_success=True,
-                seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
-                env_id=env_id,
-                status=args.status,
-                phase_config=args.phase_config,
-                policy_steps=cnt,
-            )
-            emit_metrics_line(metrics)
-            env.close()
-            if record_dir:
-                print(f"Saving video to {record_dir}")
-            print("success")
-            return metrics
-        if episode_ended:
+        if success_flag or episode_ended:
             break
 
     metrics = finalize_episode_metrics(
         progress_tracker,
-        task_success=False,
+        task_success=success_flag,
         seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
         env_id=env_id,
         status=args.status,
         phase_config=args.phase_config,
-        policy_steps=cnt if "cnt" in locals() else None,
+        policy_steps=cnt,
     )
+    if hybrid is not None:
+        metrics.update(end_reason=end_reason, sim_steps=total_sim_steps, max_sim_steps=max_sim_steps,
+                       policy_waypoints=consumed, max_waypoints=waypoint_budget, r1_predictions=cnt)
     emit_metrics_line(metrics)
     env.close()
     if record_dir:
         print(f"Saving video to {record_dir}")
-    print("failed")
+    print("success" if success_flag else "failed")
     return metrics
 
 

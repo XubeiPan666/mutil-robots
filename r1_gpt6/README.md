@@ -15,10 +15,10 @@
 | baseline | 无，完整 R1 对照 | 50 |
 | observe（A） | 记录判断和建议，执行原始 R1 | 50 |
 | prefix | 无，检验缩短前缀本身的影响 | 默认 5 |
-| correct（B） | 沿用官方阶段，选择 student、edit 或 eef | 1 至设定上限，默认最多 5 |
+| correct（B） | 沿用官方阶段，选择 student、edit 或 eef | student 1–15，edit/eef 1–5，由 GPT 选择 |
 | schedule（C） | 在 B 上增加下一阶段选择，范围限定为该条件 YAML 的阶段 | 同 B |
 
-设定 `--prefix 1` 可以让 prefix、B、C 的每次执行长度完全匹配。默认上限 5 时，B/C 还能改变重新决策的时机。各组默认预算同为 1500 个目标点；TOPP 插值后的物理步数随轨迹变化。研究入口在仿真终止或截断时停止，GPT 等待时间不占目标点预算。论文或官方脚本的结果应另列，并标明协议差异。
+GPT 每轮接收双臂各 50 个目标点的末端轨迹，剩余策略动作预算会收紧各模式允许的执行条数。`--prefix` 只控制纯 R1 的 prefix 对照。各组默认使用 `--max-sim-steps 4000`，每次 env.step() 消耗一个控制步。默认策略目标点预算与控制步上限相同，每个已执行的目标点至少需要一个控制步。单独设小 `--max-waypoints` 可以提前结束回合。metrics.json 的 sim_steps、policy_waypoints、r1_predictions 和 end_reason 分别记录实际控制步、已开始执行的目标点、模型预测次数和结束原因。比较时应在相同新预算下重跑基线和纠正组，历史 600 步结果单列。
 
 ## 本地运行
 

@@ -66,9 +66,18 @@ def answer(req):
 
 class Review:
     def review(self, req, images):
-        assert set(CAMERAS).issubset(images)
+        assert len(images) == (6 if req["step_id"] else 3)
+        assert all("current_" + k in images for k in CAMERAS)
         if req["step_id"]:
-            assert all("previous_" + key in images for key in CAMERAS)
+            for key in CAMERAS:
+                assert images["previous_" + key] == self.last_images["current_" + key]
+            previous = req["previous"]
+            assert previous["current_eef"] == self.req["current_eef"]
+            assert previous["current_state"] == self.req["current_state"]
+            assert previous["review"] == self.reply
+            assert previous["execution"]["executed_gripper_commands"]["right"] == [0.25]
+            assert previous["execution"]["waypoints_started"] == 1
+        self.last_images = images
         self.req = req
         self.reply = answer(req)
         if req["stage"] == "schedule":
@@ -128,6 +137,8 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
             path = tmp_path / f"decision_{index:04d}"
             np.testing.assert_array_equal(np.load(path / "selected.npy"), selected)
             assert (path / "global_image.png").is_file()
+            control.record_execution(1, 1, False, actions[0, :8], actions[0, 8:],
+                                     {"left": [0.75], "right": [0.25]}, False, False, False)
     if stage == "correct":
         for mutation in (dict(request_id="stale"), dict(next_phase=2), dict(steps=6)):
             with pytest.raises(ValueError):
@@ -140,6 +151,57 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
         bad["assessment"]["intent_status"] = "aligned"
         with pytest.raises(ValueError, match="Takeover"):
             apply_decision(review.req, bad, actions, [FakeArm(), FakeArm()])
+
+
+@pytest.mark.parametrize("mode,n,budget,valid", [
+    ("student", 15, 100, True), ("edit", 5, 100, True), ("eef", 5, 100, True),
+    ("edit", 6, 100, False), ("student", 16, 100, False), ("student", 3, 2, False),
+    ("student", 2, 2, True),
+])
+def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode, n, budget, valid):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+    api = ApiReviewer()
+    control = Coordinator("correct", api, tmp_path, 1, "indomain", 1000, FakeArm)
+    planner = SimpleNamespace(planner=[0, 1], env_agent=[0, 1])
+    actions = candidate()
+
+    def respond(url, *, json: dict, **kwargs):
+        import json as codec
+        content = json["input"][0]["content"]
+        limits_text, encoded = content[0]["text"].split("\n", 1)
+        req = codec.loads(encoded)
+        cap = min(15, budget)
+        assert f"student 1..{cap}" in limits_text
+        assert json["text"]["format"]["schema"]["properties"]["steps"]["maximum"] == cap
+        assert req["remaining_sim_steps"] == 3990 and req["sim_time_s"] == 0.5
+        assert req["instructions"] == {"left": "Pick.", "right": "Wait."}
+        assert req["previous"] is None and len(content) == 7
+        assert all(len(req["student_eef_trajectory"][arm]) == 50 for arm in ARMS)
+        reply = answer(req)
+        reply.update(mode=mode, steps=n)
+        if mode == "student":
+            reply["arm_behavior"] = dict.fromkeys(ARMS, "follow")
+        message = dict(type="message", role="assistant", content=[dict(type="output_text", text=codec.dumps(reply))])
+        return SimpleNamespace(status_code=200, json=lambda: dict(id="offline", status="completed", output=[message]))
+
+    monkeypatch.setattr(api.session, "post", respond)
+    def select():
+        return control.select(planner, scene(), actions, 1, {1: "pick"}, budget, sim_step=10)
+
+    if valid:
+        selected = select()
+        assert len(selected) == n
+        if mode == "student":
+            np.testing.assert_array_equal(selected, actions[:n])
+        elif mode == "eef":
+            np.testing.assert_array_equal(selected[:, 1], np.full(n, 0.02))
+        else:
+            np.testing.assert_allclose(selected[:, 0], np.linspace(0.02/n, 0.02, n))
+    else:
+        limit = min(15 if mode == "student" else 5, budget)
+        with pytest.raises(ValueError, match=f"mode={mode} steps={n} effective_limit={limit}"):
+            select()
+    api.close()
 
 
 def test_world_fk_ik_roundtrip():

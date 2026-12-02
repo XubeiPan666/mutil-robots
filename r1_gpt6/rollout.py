@@ -48,15 +48,20 @@ def main():
     parser.add_argument("--stage", required=True, choices=["baseline", "observe", "prefix", "correct", "schedule"])
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
     parser.add_argument("--seed", type=int, default=1000)
-    parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5)
+    parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5, help="Fixed length for the pure R1 prefix stage")
     parser.add_argument("--output", type=Path, required=True, help="New directory for this episode")
     parser.add_argument("--port", type=int, default=20011)
     parser.add_argument("--reviewer", choices=["codex", "api"], default="codex",
                         help="GPT stages only: ChatGPT login (default) or OpenAI Responses API via OPENAI_API_KEY")
-    parser.add_argument("--max-waypoints", type=int, default=1500)
+    parser.add_argument("--max-sim-steps", type=int, default=4000)
+    parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
     args = parser.parse_args()
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be an unsigned 32-bit integer")
+    if args.max_sim_steps < 1:
+        parser.error("--max-sim-steps must be positive")
+    if args.max_waypoints is None:
+        args.max_waypoints = args.max_sim_steps
     if args.max_waypoints < 1:
         parser.error("--max-waypoints must be positive")
     factory = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"
@@ -84,7 +89,8 @@ def main():
                 reviewer=MODEL if uses_gpt else None,
                 reviewer_backend=args.reviewer if uses_gpt else None,
                 effort=EFFORT if uses_gpt else None,
-                prefix=args.prefix,
+                prefix=args.prefix if args.stage == "prefix" else None,
+                max_sim_steps=args.max_sim_steps,
                 max_waypoints=args.max_waypoints,
             ),
         )
@@ -107,7 +113,7 @@ def main():
             max_steps=args.max_waypoints,
             timeout_s=float("inf"),
         )
-        metrics = evaluator.main(config, hybrid=hybrid, waypoint_budget=args.max_waypoints)
+        metrics = evaluator.main(config, hybrid=hybrid, waypoint_budget=args.max_waypoints, max_sim_steps=args.max_sim_steps)
         write_json(out / "metrics.json", metrics)
     except Exception as exc:
         write_json(out / "error.json", dict(type=type(exc).__name__, detail=str(exc)))
