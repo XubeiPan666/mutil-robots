@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from r1_gpt6 import R1_CONFIG
 from r1_gpt6.controller import ARMS, CAMERAS, Coordinator, apply_decision
 from r1_gpt6.kinematics import RobotArm
-from r1_gpt6.reviewer import CodexReviewer, MODEL, EFFORT, decision_schema
+from r1_gpt6.reviewer import ApiReviewer, CodexReviewer, MODEL, EFFORT, decision_schema
 from r1_gpt6.rollout import R1Client
 from r1_gpt6.serve import create_app
 
@@ -197,6 +197,54 @@ def test_codex_multimodal_protocol(tmp_path):
     req = dict(stage="observe", request_id="id", prefix_cap=5, phases={1: "pick"}, current_phase=1)
     reviewer = CodexReviewer(tmp_path, factory=Rpc)
     assert reviewer.review(req, {"global_image": b"png"}) == {}
+    reviewer.close()
+
+
+def test_api_multimodal_review_and_episode_context(monkeypatch):
+    from requests import Response
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-credential")
+    req = dict(stage="observe", request_id="r1", prefix_cap=5, phases={1: "pick"}, current_phase=1)
+    reviewer = ApiReviewer()
+    payloads = []
+
+    def send(prepared, **kwargs):
+        assert prepared.url == "https://api.openai.com/v1/responses"
+        assert prepared.headers["Authorization"] == "Bearer test-only-credential"
+        assert kwargs["allow_redirects"] is False
+        payloads.append(json.loads(prepared.body))
+        response = Response()
+        response.status_code = 200
+        message = dict(type="message", role="assistant", content=[dict(type="output_text", text='{"steps":1}')])
+        response._content = json.dumps(dict(id="resp_test", status="completed",
+                                            output=[dict(type="reasoning"), message])).encode()
+        return response
+
+    monkeypatch.setattr(reviewer.session, "send", send)
+    for _ in range(2):
+        assert reviewer.review(req, {"wrist": b"png"}) == {"steps": 1}
+    first, second = payloads
+    assert first["model"] == MODEL and first["reasoning"]["effort"] == EFFORT
+    assert first["text"]["format"]["schema"] == decision_schema(req)
+    assert first["input"][0]["content"][-2:] == [
+        {"type": "input_text", "text": "wrist"}, {"type": "input_image", "image_url": "data:image/png;base64,cG5n"}
+    ]
+    assert "previous_response_id" not in first and second["previous_response_id"] == "resp_test"
+    reviewer.close()
+
+
+def test_api_auth_failures_do_not_expose_key(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        ApiReviewer()
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-credential")
+    reviewer = ApiReviewer()
+    error = SimpleNamespace(status_code=401, headers={"x-request-id": "test-id"}, text="invalid test-only-credential")
+    monkeypatch.setattr(reviewer.session, "post", lambda *a, **kw: error)
+    req = dict(stage="observe", request_id="r1", prefix_cap=5, phases={1: "pick"}, current_phase=1)
+    with pytest.raises(RuntimeError, match="HTTP 401") as caught:
+        reviewer.review(req, {})
+    assert "test-only-credential" not in str(caught.value)
     reviewer.close()
 
 

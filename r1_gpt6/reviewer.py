@@ -1,13 +1,15 @@
-"""A personal Codex subscription serves one multimodal reviewer per episode."""
+"""Episode-scoped multimodal reviewers for Codex and the OpenAI Responses API."""
 
 import base64
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import shutil
 import time
 
 from PIL import Image
+import requests
 
 from .upstream.gate_assessment import GATE_INSTRUCTION
 from .upstream.schema import response_schema
@@ -56,6 +58,62 @@ def png(image):
     output = BytesIO()
     Image.fromarray(image).convert("RGB").save(output, format="PNG")
     return output.getvalue()
+
+
+class ApiReviewer:
+    def __init__(self, timeout=300):
+        key = os.environ.get("OPENAI_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("--reviewer api requires OPENAI_API_KEY in the evaluation environment")
+        # An explicit auth handler takes precedence over ~/.netrc while allowing the cluster HTTPS proxy.
+        def bearer_auth(prepared):
+            prepared.headers["Authorization"] = "Bearer " + key
+            return prepared
+
+        self.session = requests.Session()
+        self.session.auth = bearer_auth
+        self.timeout = timeout
+        self.previous_response_id = None
+
+    def review(self, request, images):
+        content = [{"type": "input_text", "text": json.dumps(request, allow_nan=False)}]
+        for label, data in images.items():
+            content.append({"type": "input_text", "text": label})
+            image_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+            content.append({"type": "input_image", "image_url": image_url})
+        payload = dict(
+            model=MODEL,
+            reasoning={"effort": EFFORT},
+            instructions=INSTRUCTIONS,
+            input=[{"role": "user", "content": content}],
+            text={"format": {"type": "json_schema", "name": "r1_decision", "strict": True,
+                             "schema": decision_schema(request)}},
+            store=True,
+        )
+        if self.previous_response_id:
+            payload["previous_response_id"] = self.previous_response_id
+        response = self.session.post(
+            "https://api.openai.com/v1/responses", json=payload, timeout=(10, self.timeout), allow_redirects=False
+        )
+        if response.status_code != 200:
+            # Authentication errors can echo credentials in their response body.
+            raise RuntimeError(f"OpenAI review failed: HTTP {response.status_code}, "
+                               f"request ID {response.headers.get('x-request-id', 'unknown')}")
+        result = response.json()
+        if result.get("status") != "completed":
+            raise RuntimeError("OpenAI review did not complete")
+        messages = [item for item in result["output"] if item["type"] != "reasoning"]
+        if len(messages) != 1 or messages[0]["type"] != "message" or messages[0].get("role") != "assistant":
+            raise RuntimeError("Expected one assistant decision from OpenAI")
+        parts = messages[0]["content"]
+        if len(parts) != 1 or parts[0]["type"] != "output_text":
+            raise RuntimeError("OpenAI returned no decision text (possibly a refusal)")
+        decision = json.loads(parts[0]["text"])
+        self.previous_response_id = result["id"]
+        return decision
+
+    def close(self):
+        self.session.close()
 
 
 class CodexReviewer:

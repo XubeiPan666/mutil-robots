@@ -43,7 +43,27 @@ python -m r1_gpt6.rollout --stage correct --condition indomain --seed 1000 --out
 
 条件名为 `indomain`、`reorder`、`sync`、`syncreorder`。官方 clean 脚本在每个条件使用种子 1000 至 1099。B 和 C 的模型、检查点、种子、前缀上限与目标点预算应保持一致。B/C 遇到局部 IK 拒绝会保留现场，统计结果时请同时列出错误局数。
 
-**Codex 账户**。A/B/C 会在仿真进程所在机器启动本地 `codex app-server`，要求个人 Codex CLI 已用 ChatGPT 账号登录，且账号可使用 `gpt-6-astra`。每个决策向该服务发送仿真 RGB、机器人状态、候选轨迹和指令，消耗该账号可用的 Codex 额度。模型和推理强度集中在 [reviewer.py](reviewer.py)，当前固定为 `gpt-6-astra / xhigh`。连接确认账号类型、提供方、模型名和推理强度。请在个人账户环境使用此入口；共享集群账号的凭据隔离与隧道部署可在部署阶段另行安排。
+**选择审查方式**。observe、correct、schedule 可以通过 `--reviewer` 选择 GPT 的调用方式。两种方式都发送相同的仿真 RGB、机器人状态、候选轨迹和指令，使用相同的决策格式及 `gpt-6-astra / xhigh`。每局的 `run.json` 记录所选方式。baseline 和 prefix 只运行 R1。
+
+- `--reviewer codex` 为默认值。在仿真机启动 `codex app-server`，使用已登录的 ChatGPT 账号及其 Codex 用量。
+- `--reviewer api` 由仿真进程直接请求 OpenAI Responses API，使用环境变量 `OPENAI_API_KEY`。计算节点需要能访问 `api.openai.com`，API 项目需要有模型权限和可用额度。每局使用存储的响应 ID 延续审查上下文。服务错误会中止该局，便于单独统计。
+
+在独占 Linux 账号的提交终端输入密钥，再用已有的 `sbatch --export=ALL` 提交评测脚本。密钥输入时不回显。共享同一 Linux 用户的进程缺少凭据隔离。
+
+```bash
+read -rsp 'OpenAI API Key: ' OPENAI_API_KEY
+echo
+export OPENAI_API_KEY
+```
+
+在作业脚本中，R1 服务就绪后，可以这样运行一次 API 审查（`PORT` 和 `RUN` 由作业脚本设置）：
+
+```bash
+python -m r1_gpt6.rollout --stage observe --reviewer api --condition indomain \
+  --seed 1000 --port "$PORT" --output "$RUN/episode"
+```
+
+提交后可在登录终端执行 `unset OPENAI_API_KEY`。作业使用提交时导出的值。[Responses API 文档](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
 ## 结果与本地验证
 

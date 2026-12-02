@@ -11,7 +11,7 @@ import requests
 
 from . import R1_CONFIG
 from .controller import CAMERAS, Coordinator, write_json
-from .reviewer import CodexReviewer, MODEL, EFFORT, png
+from .reviewer import ApiReviewer, CodexReviewer, MODEL, EFFORT, png
 
 
 class R1Client:
@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5)
     parser.add_argument("--output", type=Path, required=True, help="New directory for this episode")
     parser.add_argument("--port", type=int, default=20011)
+    parser.add_argument("--reviewer", choices=["codex", "api"], default="codex",
+                        help="GPT stages only: ChatGPT login (default) or OpenAI Responses API via OPENAI_API_KEY")
     parser.add_argument("--max-waypoints", type=int, default=1500)
     args = parser.parse_args()
     if not 0 <= args.seed < 2**32:
@@ -80,15 +82,19 @@ def main():
                 condition=args.condition,
                 policy=health,
                 reviewer=MODEL if uses_gpt else None,
+                reviewer_backend=args.reviewer if uses_gpt else None,
                 effort=EFFORT if uses_gpt else None,
                 prefix=args.prefix,
                 max_waypoints=args.max_waypoints,
             ),
         )
         if uses_gpt:
-            agent_dir = out / "reviewer"
-            agent_dir.mkdir()
-            reviewer = CodexReviewer(agent_dir)
+            if args.reviewer == "api":
+                reviewer = ApiReviewer()
+            else:
+                agent_dir = out / "reviewer"
+                agent_dir.mkdir()
+                reviewer = CodexReviewer(agent_dir)
         hybrid = Coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed)
         reversed_order = args.condition in ("reorder", "syncreorder")
         config = evaluator.Args(
