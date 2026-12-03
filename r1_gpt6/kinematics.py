@@ -1,7 +1,6 @@
 """Robot-only candidate preview and local world-space TCP correction."""
 
 import numpy as np
-from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .upstream.action_edit_kinematics import pose, transform
@@ -41,16 +40,22 @@ class RobotArm:
             for row in actions
         ]
 
-    def solve(self, target, reference):
+    def bounded_step(self, target, measured_joints):
+        """One RoboDojo damped-Jacobian update from the measured Panda joints."""
+        q = np.asarray(measured_joints, dtype=float)
         goal = transform(target["position"], target["quaternion_wxyz"])
-        # Stay near the R1 branch for edits and near the last command for recovery.
-        low = np.maximum(self.limits[:, 0], reference - 0.35)
-        high = np.minimum(self.limits[:, 1], reference + 0.35)
-        q = np.clip(reference, low, high)
-        fit = least_squares(
-            lambda x: error(goal, self.fk(x)), q, bounds=(low, high), jac="3-point", diff_step=1e-4, max_nfev=100
-        )
-        residual = error(goal, self.fk(fit.x))
-        if not fit.success or np.linalg.norm(residual[:3]) > 0.004 or np.linalg.norm(residual[3:]) > 0.035:
-            raise ValueError("Requested local TCP correction is unreachable within tolerance")
-        return fit.x
+        now = self.fk(q)
+        delta_pose = error(goal, now)
+        for part, cap in ((delta_pose[:3], 0.02), (delta_pose[3:], 0.1)):
+            part *= min(1.0, cap / max(np.linalg.norm(part), 1e-12))
+        jac = np.empty((6, len(q)))
+        for i in range(len(q)):
+            shifted = q.copy()
+            shifted[i] += 1e-5
+            jac[:, i] = error(self.fk(shifted), now) / 1e-5
+        delta = jac.T @ np.linalg.solve(jac @ jac.T + 0.05**2 * np.eye(6), delta_pose)
+        low = np.maximum(self.limits[:, 0], q - 0.05)
+        high = np.minimum(self.limits[:, 1], q + 0.05)
+        if np.any(low > high) or not np.isfinite(delta).all():
+            raise ValueError("No finite joint command within the bounded correction interval")
+        return np.clip(q + delta, low, high)

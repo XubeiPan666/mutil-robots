@@ -20,7 +20,7 @@ def write_json(path, value):
 
 
 def apply_decision(req, decision, candidate, arms):
-    """Return synchronized absolute joint targets and the next prompt phase."""
+    """Validate the full review and prepare Cartesian goals for online execution."""
     mode, stage = decision["mode"], req["stage"]
     n = decision["steps"]
     behaviors = decision["arm_behavior"]
@@ -40,6 +40,7 @@ def apply_decision(req, decision, candidate, arms):
         raise ValueError("Inconsistent mode/arm behavior")
     validate_assessment(decision, req)
     output = candidate[:n].copy()
+    corrections = {}
     for i, name in enumerate(ARMS):
         behavior = behaviors[name]
         local = {
@@ -59,16 +60,15 @@ def apply_decision(req, decision, candidate, arms):
             joint[:] = arm.q[:7]
             grip[:] = req["previous_gripper_command"][name]
         elif mode == "edit":
-            for j, target in enumerate(edited_targets(path, n, local["edit"])):
-                joint[j] = arm.solve(target, joint[j])
+            corrections[i] = (arm, edited_targets(path, n, local["edit"]))
             if local["edit"]["gripper"] != "keep":
                 grip[:] = -1 if local["edit"]["gripper"] == "closed" else 1
         else:
-            joint[:] = arm.solve(local["target"], arm.q[:7])
+            corrections[i] = (arm, [local["target"]] * n)
             grip[:] = -1 if local["target"]["gripper_closed"] else 1
     if stage == "observe":
-        return candidate[:req["remaining_waypoints"]], req["current_phase"]
-    return output, phase
+        return candidate[:req["remaining_waypoints"]], req["current_phase"], corrections
+    return output, phase, corrections
 
 
 class Coordinator:
@@ -84,6 +84,7 @@ class Coordinator:
         self.previous_images = {}
         self.index = 0
         self.next_phase = None
+        self.corrections = {}
 
     def select(self, planner, example, candidate, phase, phases, remaining=1500, *,
                sim_step=0, max_sim_steps=4000, control_freq=20):
@@ -139,8 +140,10 @@ class Coordinator:
         payload.update({"current_" + k: v for k, v in images.items()})
         decision = self.reviewer.review(request, payload)
         write_json(folder / "review.json", decision)
-        selected, self.next_phase = apply_decision(request, decision, candidate, arms)
-        np.save(folder / "selected.npy", selected)
+        selected, self.next_phase, self.corrections = apply_decision(request, decision, candidate, arms)
+        self.selected = selected
+        if not self.corrections:
+            np.save(folder / "selected.npy", selected)
         self.previous = dict(
             current_state=request["current_state"],
             phase=phase,
@@ -155,9 +158,16 @@ class Coordinator:
         self.index += 1
         return selected
 
+    def resolve_waypoint(self, index, measured_joints):
+        """Fill only the corrected joint slots, immediately before this waypoint runs."""
+        for i, (arm, targets) in self.corrections.items():
+            self.selected[index, i * 8 : i * 8 + 7] = arm.bounded_step(targets[index], measured_joints[i])
+
     def record_execution(self, waypoints, sim_steps, ended, last0, last1, grippers, success, terminated, truncated):
         if self.previous is None:
             return
+        if self.corrections:
+            np.save(self.directory / f"decision_{self.index - 1:04d}" / "selected.npy", self.selected[:waypoints])
         result = dict(
             waypoints_started=waypoints,
             simulation_steps=sim_steps,

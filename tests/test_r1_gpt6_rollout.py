@@ -19,6 +19,7 @@ from r1_gpt6.controller import Coordinator
     ("none", False, 7, 50, "max_sim_steps"),
     ("none", False, 4000, 2, "max_waypoints"),
     ("limit", False, 603, 603, "max_sim_steps"),
+    ("correct", False, 5, 10, "max_sim_steps"),
 ])
 def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch, tmp_path, terminal, expected, limit, budget, reason):
     root = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"
@@ -56,6 +57,8 @@ def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch,
 
         def step(self, actions):
             both_actions.append(actions)
+            if terminal == "correct":
+                q[0, 0] += 0.001
             stop = len(both_actions) == 7
             assert len(both_actions) <= (limit if terminal == "limit" else 7)
             return (
@@ -99,6 +102,14 @@ def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch,
     spec.loader.exec_module(mod)
     monkeypatch.setattr(mod, "get_unified_model_input", lambda *a: {})
     coordinator = Coordinator("prefix", None, tmp_path, 5, "indomain", 1000)
+    if terminal == "correct":
+        coordinator.corrections = {0: None}
+        def resolve(index, measured):
+            # Two native ticks per waypoint. Nothing beyond the early cutoff may be resolved.
+            assert index < 3 and len(both_actions) == 2 * index
+            assert measured[0][0] == pytest.approx(0.002 * index)
+            actions[index, 0] = measured[0][0] + 0.01
+        monkeypatch.setattr(coordinator, "resolve_waypoint", resolve)
     records = []
     monkeypatch.setattr(coordinator, "record_execution", lambda *args: records.append(args))
     args = mod.Args(
@@ -110,7 +121,7 @@ def test_official_loop_steps_two_arms_and_stops_on_episode_boundary(monkeypatch,
         phase_config="script/MACG/two_arms_stack_cube/stack_cubes_indomain.yaml",
     )
     metrics = mod.main(args, hybrid=coordinator, waypoint_budget=budget, max_sim_steps=limit)
-    sim_steps = limit if terminal == "limit" else min(7, 2 * budget)
+    sim_steps = limit if terminal == "limit" else min(7, limit, 2 * budget)
     waypoints = (sim_steps + 1) // 2
     assert env.closed and len(both_actions) == metrics["sim_steps"] == sim_steps
     assert metrics["end_reason"] == reason

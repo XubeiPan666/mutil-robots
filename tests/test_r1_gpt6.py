@@ -66,7 +66,7 @@ class FakeArm:
     def preview(self, rows):
         return [dict(position=row[:3].tolist(), quaternion_wxyz=[1, 0, 0, 0], gripper_closed=False) for row in rows]
 
-    def solve(self, target, reference):
+    def bounded_step(self, target, reference):
         return np.r_[target["position"], reference[3:]]
 
 
@@ -147,6 +147,8 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
     for index in range(2):
         actions = np.asarray(client.infer(scene())["actions"])
         selected = control.select(planner, scene(), actions, 1, {1: "pick", 2: "place"})
+        for j in range(len(selected)):
+            control.resolve_waypoint(j, [np.zeros(7), np.zeros(7)])
         if stage in ("observe", "baseline"):
             np.testing.assert_array_equal(selected, actions)
         elif stage == "prefix":
@@ -164,10 +166,11 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
                 np.testing.assert_allclose(selected[:, 7], -1)
         if stage not in ("baseline", "prefix"):
             path = tmp_path / f"decision_{index:04d}"
-            np.testing.assert_array_equal(np.load(path / "selected.npy"), selected)
             assert (path / "global_image.png").is_file()
             control.record_execution(1, 1, False, actions[0, :8], actions[0, 8:],
                                      {"left": [0.75], "right": [0.25]}, False, False, False)
+            saved = np.load(path / "selected.npy")
+            np.testing.assert_array_equal(saved, selected[:1] if control.corrections else selected)
     if stage == "correct":
         for mutation in (dict(request_id="stale"), dict(next_phase=2), dict(steps=6)):
             with pytest.raises(ValueError):
@@ -219,6 +222,8 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
 
     if valid:
         selected = select()
+        for j in range(n):
+            control.resolve_waypoint(j, [np.zeros(7), np.zeros(7)])
         assert len(selected) == n
         if mode == "student":
             np.testing.assert_array_equal(selected, actions[:n])
@@ -233,7 +238,7 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
     api.close()
 
 
-def test_world_fk_ik_roundtrip():
+def test_world_frame_bounded_step_tracks_from_measured_joints():
     base = SimpleNamespace(p=np.array([1.0, 0.5, 0]), q=np.array([0.0, 0, 0, 1]))
 
     class Pin:
@@ -250,9 +255,15 @@ def test_world_fk_ik_roundtrip():
             robot=SimpleNamespace(get_qpos=lambda: np.zeros((1, 9)), pose=base), tcp=SimpleNamespace(pose=base)
         ),
     )
-    goal = dict(position=[1.02, 0.5, 0], quaternion_wxyz=base.q)
-    joints = arm.solve(goal, np.zeros(7))
-    np.testing.assert_allclose(joints[:3], [-0.02, 0, 0], atol=1e-5)
+    goal = dict(position=[1.04, 0.5, 0], quaternion_wxyz=base.q)
+    joints = arm.bounded_step(goal, np.zeros(7))
+    np.testing.assert_allclose(joints[:3], [-0.02 / 1.0025, 0, 0], atol=1e-8)
+    # A second update to the same absolute EEF target uses fresh measurements.
+    near_goal = np.array([-0.038, 0, 0, 0, 0, 0, 0])
+    second = arm.bounded_step(goal, near_goal)
+    assert -0.04 < second[0] < -0.0399
+    arm.limits[0, 0] = -0.039
+    assert arm.bounded_step(goal, near_goal)[0] == -0.039
 
 
 def test_codex_multimodal_protocol(tmp_path):

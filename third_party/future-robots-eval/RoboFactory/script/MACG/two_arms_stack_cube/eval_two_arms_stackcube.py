@@ -4,7 +4,6 @@ sys.path.insert(0, './policy/Diffusion-Policy')
 
 import os
 import time
-from collections import defaultdict
 from dataclasses import dataclass
 from typing import List, Optional, Annotated, Union
 
@@ -425,6 +424,18 @@ def get_unified_model_answer(example):
     return result
 
 
+def waypoint_commands(planner, start, target, arm_index):
+    """Interpolate one Panda waypoint and retain its gripper command throughout."""
+    try:
+        _, positions, _, _, _ = planner.TOPP(np.vstack((start, target[:7])), 0.05, verbose=True)
+    except Exception as exc:
+        print(f"Planner error (agent {arm_index}): {exc}")
+        positions = None
+    if not isinstance(positions, np.ndarray) or not len(positions):
+        return target[None, :]
+    return np.column_stack((positions, np.full(len(positions), target[7])))
+
+
 def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     np.set_printoptions(suppress=True, precision=5)
     verbose = not args.quiet
@@ -609,9 +620,6 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
                 print(f"Timeout reached: {args.timeout_s}s. Failing.")
             break
 
-        action_dict = defaultdict(list)
-        action_step_dict = defaultdict(list)
-
         cnt += 1
         infer_result = get_unified_model_answer(unified_example)
         action_array = np.asarray(infer_result['actions'])
@@ -631,82 +639,28 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
             raise AssertionError(f"Expected at least 16 dims, got {action_array.shape}")
 
         horizon = min(50, action_array.shape[0])
-        for i in range(horizon):
-            now_action16 = action_array[i]
-
-            now0 = now_action16[:8]
-            now1 = now_action16[8:16]
-
-            raw_obs = env.get_obs()
-
-            if i == 0:
-                current_qpos_0 = raw_obs['agent']['panda-0']['qpos'].squeeze(0)[:-2].numpy()
-            else:
-                current_qpos_0 = action_array[i - 1][:7]
-
-            if i == 0:
-                current_qpos_1 = raw_obs['agent']['panda-1']['qpos'].squeeze(0)[:-2].numpy()
-            else:
-                current_qpos_1 = action_array[i - 1][8:15]
-
-            path0 = np.vstack((current_qpos_0, now0[:-1]))
-            try:
-                times0, pos0, v0, a0, dur0 = planner.planner[0].TOPP(path0, 0.05, verbose=True)
-            except Exception as e:
-                print(f"Planner error (agent 0): {e}")
-                if hybrid is None:
-                    action_now0 = np.hstack([now0[:-1], now0[-1]])
-                    action_dict['panda-0'].append(action_now0)
-                    action_step_dict['panda-0'].append(1)
-                pos0 = np.empty((0, 7))
-
-            path1 = np.vstack((current_qpos_1, now1[:-1]))
-            try:
-                times1, pos1, v1, a1, dur1 = planner.planner[1].TOPP(path1, 0.05, verbose=True)
-            except Exception as e:
-                print(f"Planner error (agent 1): {e}")
-                if hybrid is None:
-                    action_now1 = np.hstack([now1[:-1], now1[-1]])
-                    action_dict['panda-1'].append(action_now1)
-                    action_step_dict['panda-1'].append(1)
-                pos1 = np.empty((0, 7))
-
-            n_step0 = pos0.shape[0] if isinstance(pos0, np.ndarray) else 0
-            n_step1 = pos1.shape[0] if isinstance(pos1, np.ndarray) else 0
-
-            if n_step0 == 0:
-                action_now0 = np.hstack([now0[:-1], now0[-1]])
-                action_dict['panda-0'].append(action_now0)
-                action_step_dict['panda-0'].append(1)
-            else:
-                action_step_dict['panda-0'].append(n_step0)
-                for j in range(n_step0):
-                    true_action0 = np.hstack([pos0[j], now0[-1]])
-                    action_dict['panda-0'].append(true_action0)
-
-            if n_step1 == 0:
-                action_now1 = np.hstack([now1[:-1], now1[-1]])
-                action_dict['panda-1'].append(action_now1)
-                action_step_dict['panda-1'].append(1)
-            else:
-                action_step_dict['panda-1'].append(n_step1)
-                for j in range(n_step1):
-                    true_action1 = np.hstack([pos1[j], now1[-1]])
-                    action_dict['panda-1'].append(true_action1)
-
-        start_idx = [0, 0]
         episode_ended = False
         sim_steps = 0
         grippers = {"left": [], "right": []}
+        corrections = hybrid.corrections if hybrid is not None else {}
         for i in range(horizon):
-            max_step = max(action_step_dict['panda-0'][i], 
-                          action_step_dict['panda-1'][i])
+            if i == 0 or corrections:
+                raw_obs = env.get_obs()
+                measured = [raw_obs['agent'][uid]['qpos'].squeeze(0)[:-2].numpy()
+                            for uid in ('panda-0', 'panda-1')]
+            if corrections:
+                hybrid.resolve_waypoint(i, measured)
+            paths = []
+            for arm_index in range(2):
+                offset = arm_index * 8
+                start = (measured[arm_index] if i == 0 or arm_index in corrections
+                         else action_array[i - 1, offset:offset + 7])
+                paths.append(waypoint_commands(planner.planner[arm_index], start,
+                                               action_array[i, offset:offset + 8], arm_index))
+            max_step = max(len(path) for path in paths)
             for j in range(max_step):
-                true_action = dict()
-                now_step0 = min(j, action_step_dict['panda-0'][i] - 1)
-                now_step1 = min(j, action_step_dict['panda-1'][i] - 1)
-                true_action['panda-0'] = action_dict['panda-0'][start_idx[0] + now_step0]
-                true_action['panda-1'] = action_dict['panda-1'][start_idx[1] + now_step1]
+                true_action = {uid: path[min(j, len(path) - 1)]
+                               for uid, path in zip(('panda-0', 'panda-1'), paths)}
                 observation, reward, terminated, truncated, info = env.step(true_action)
                 sim_steps += 1
                 sample_progress(progress_tracker, info, observation)
@@ -731,16 +685,11 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
                 print(true_action)
                 print("max_step", max_step)
 
-            start_idx[0] += action_step_dict['panda-0'][i]
-            start_idx[1] += action_step_dict['panda-1'][i]
             if episode_ended:
                 break
 
-        last0 = action_dict['panda-0'][start_idx[0] - 1]
-        last1 = action_dict['panda-1'][start_idx[1] - 1]
-        
+        last0, last1 = true_action["panda-0"], true_action["panda-1"]
         if hybrid is not None:
-            last0, last1 = true_action["panda-0"], true_action["panda-1"]
             episode_ended = episode_ended or consumed + i + 1 >= waypoint_budget
             hybrid.record_execution(i + 1, sim_steps, episode_ended, last0, last1, grippers,
                                     _to_bool_flag(info.get("success", False)),
