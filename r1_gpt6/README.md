@@ -81,3 +81,13 @@ uv run --frozen --with flask python -m pytest -q tests/test_r1_gpt6.py tests/tes
 
 - 训练代码从本地 future-robots 的 255b1e4 分出。内嵌评测树从 future-robots-eval 的 746b63341108246a1e933c2edfd2e9a2e450a657 导入，本分支扩展了叠方块的决策边界。
 - [upstream](upstream/) 保留了本地 GPT-as-Policy 发布版中用于本实验的审查门控、双臂响应格式、动作编辑、验证及 stdio 传输代码，保留原许可证和声明。传输层适配 Windows，并关闭了原始 RPC 消息转储。该发布版 release-manifest.json 的 SHA-256 为 `bb46985a929a227049fdb6a657e4e747406d6c65b6cee5a8f6aeb1fb0ecd2f511`。原仓库的实验报告、历史结果和其他模拟器不参与本实验。
+
+## amax 单机评测
+
+工作区默认位于 `/data6/pxb/mutil-robots`。更新同一工作区的训练主库，并配置好工作区的 `load_env.sh` 和 `load_eval_env.sh` 后，可在研究仓库根目录的 tmux 中执行：
+
+```bash
+CUDA_VISIBLE_DEVICES=4 bash r1_gpt6/eval_stack4000.sh baseline
+```
+
+纠正组将末尾参数改为 `correct`，运行前在当前终端导出 `xb_OPENAI_API_KEY`。每次评测独立创建输出目录，服务绑定系统分配的回环端口。Alex 继续使用同一脚本通过 sbatch 提交。

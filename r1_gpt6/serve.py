@@ -88,12 +88,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-dir", required=True, type=Path)
     parser.add_argument("--port", type=int, default=20011)
+    parser.add_argument("--port-file", type=Path, help="Publish the bound port for a local rollout")
     args = parser.parse_args()
     from openpi.policies.policy_config import create_trained_policy
 
     path = args.checkpoint_dir.resolve(strict=True)
     policy = create_trained_policy(deployment_config(path), path)
-    create_app(policy, path).run(host="127.0.0.1", port=args.port, threaded=False)
+    app = create_app(policy, path)
+    if args.port_file is None:
+        app.run(host="127.0.0.1", port=args.port, threaded=False)
+        return
+    serve_with_port_file(app, args.port, args.port_file)
+
+
+def serve_with_port_file(app, port, port_file):
+    from werkzeug.serving import make_server
+
+    with make_server("127.0.0.1", port, app) as server:
+        temporary = port_file.with_suffix(".tmp")
+        temporary.write_text(f"{server.server_port}\n", encoding="ascii")
+        temporary.replace(port_file)
+        server.serve_forever()
 
 
 if __name__ == "__main__":

@@ -1,8 +1,11 @@
 """Offline contract checks. No credentials, weights, network service or GPU required."""
 
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Barrier
 from types import SimpleNamespace
+from urllib.request import ProxyHandler, build_opener
 
 import numpy as np
 import pytest
@@ -13,7 +16,33 @@ from r1_gpt6.controller import ARMS, CAMERAS, Coordinator, apply_decision
 from r1_gpt6.kinematics import RobotArm
 from r1_gpt6.reviewer import ApiReviewer, CodexReviewer, MODEL, EFFORT, decision_schema
 from r1_gpt6.rollout import R1Client
-from r1_gpt6.serve import create_app
+from r1_gpt6.serve import create_app, serve_with_port_file
+
+
+def test_simultaneous_servers_publish_their_own_bound_ports(tmp_path, monkeypatch):
+    from werkzeug.serving import BaseWSGIServer
+
+    ready = Barrier(3, timeout=10)
+
+    def handle_one(server):
+        server.timeout = 10
+        ready.wait()
+        server.handle_request()
+
+    monkeypatch.setattr(BaseWSGIServer, "serve_forever", handle_one)
+    http = build_opener(ProxyHandler({}))
+    with ThreadPoolExecutor(2) as pool:
+        files = [tmp_path / f"server-{i}.port" for i in range(2)]
+        futures = [pool.submit(serve_with_port_file, create_app(None, str(i)), 0, path)
+                   for i, path in enumerate(files)]
+        ready.wait()
+        ports = [int(path.read_text()) for path in files]
+        assert ports[0] != ports[1]
+        for i, port in enumerate(ports):
+            with http.open(f"http://127.0.0.1:{port}/health", timeout=5) as response:
+                assert json.load(response)["checkpoint"] == str(i)
+        for future in futures:
+            future.result()
 
 
 def scene():
