@@ -11,10 +11,14 @@
 # Plain Pi0.5 six-task baseline. Submission and W&B destination are chosen by the user.
 set -eo pipefail
 if [[ $# -ne 0 ]]; then echo "This matched-baseline script takes no arguments." >&2; exit 2; fi
-source "$(ws_find mutil-robots)/load_env.sh"
+if [[ -z ${PROJECT_WS:-} ]] && command -v ws_find >/dev/null; then
+    PROJECT_WS=$(ws_find mutil-robots)
+fi
+export PROJECT_WS="${PROJECT_WS:-/data6/pxb/mutil-robots}"
+source "$PROJECT_WS/code/mutil-robots/scripts/run_context.sh" 4,5
+source "$PROJECT_WS/load_env.sh"
 export PYTHONNOUSERSITE=1
 unset JAX_PLATFORMS
-# Keep Slurm's CUDA_VISIBLE_DEVICES unchanged.
 cd "$PROJECT_WS/code/mutil-robots"
 
 export FUTURE_DATA_ROOT="$PROJECT_WS/datasets/paper6"
@@ -23,7 +27,6 @@ export FUTURE_ASSETS_DIR="$FUTURE_DATA_ROOT"
 export FUTURE_CHECKPOINT_ROOT="$PROJECT_WS/checkpoints"
 export FUTURE_PI05_PARAMS="$PROJECT_WS/cache/openpi/openpi-assets/checkpoints/pi05_base/params"
 
-: "${SLURM_JOB_ID:?Submit this script with sbatch, not bash on a login node}"
 : "${WANDB_API_KEY:?Set your session WANDB_API_KEY before submitting}"
 : "${WANDB_ENTITY:?Choose your own W&B username or team before submitting}"
 : "${WANDB_PROJECT:?Choose a W&B project before submitting}"
@@ -35,12 +38,14 @@ export WANDB_DATA_DIR="$PROJECT_WS/cache/wandb-data"
 export WANDB_DISABLE_CODE=true
 unset WANDB_RUN_ID WANDB_RESUME
 CONFIG=pi05_two_arms_multi_task
-EXP_NAME="pi05_paper6_${SLURM_JOB_ID}"
+EXP_NAME="pi05_paper6_${RUN_ID}"
 RUN_DIR="$PROJECT_WS/runs/$EXP_NAME"
 mkdir -p "$WANDB_DIR" "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR" "$WANDB_DATA_DIR" "$RUN_DIR"
 test ! -e "$FUTURE_CHECKPOINT_ROOT/$CONFIG/$EXP_NAME"
 
-echo "Node: $(hostname -f); job: $SLURM_JOB_ID; experiment: $EXP_NAME"
+if [[ -z ${SLURM_JOB_ID:-} ]]; then exec > >(tee -a "$RUN_DIR/train.log") 2>&1; fi
+
+echo "Node: $(hostname -f); job: $RUN_ID; experiment: $EXP_NAME"
 echo "Started: $(date -Is); W&B: $WANDB_ENTITY/$WANDB_PROJECT"
 git rev-parse HEAD | tee "$RUN_DIR/git_commit.txt"
 git status --short > "$RUN_DIR/git_status.txt"

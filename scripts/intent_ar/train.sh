@@ -18,7 +18,8 @@ CONFIG: r1 | r2 | r3 (or the corresponding full config name)
   r1 = pi05_intent_ar_r1_no_comm_fixed_order
   r2 = pi05_intent_ar_r2_comm_fixed_order
   r3 = pi05_intent_ar_r3_comm_random_order
-Default: batch 32, FSDP 4, 30000 steps, save/keep every 5000 steps, W&B enabled.
+Standalone: bash scripts/intent_ar/train.sh CONFIG [--smoke] [--gpus 2|4]
+Default: batch 32, FSDP 4 under Slurm or 2 standalone, 30000 steps, save/keep every 5000 steps, W&B enabled.
 --smoke: batch 32, 2 steps and per-step logging; validates the real target batch.
 --gpus: FSDP shard count. The sbatch --gres request must match this value.
 Required exported variables: FUTURE_INTENT_STATS_DIR, WANDB_API_KEY,
@@ -38,7 +39,8 @@ shift
 MODE=full
 BATCH_SIZE=32
 FSDP_DEVICES=4
-EXPECTED_GPUS=4
+if [[ -z ${SLURM_JOB_ID:-} ]]; then FSDP_DEVICES=2; fi
+EXPECTED_GPUS=$FSDP_DEVICES
 TRAIN_STEPS=30000
 LOG_INTERVAL=50
 SAVE_INTERVAL=5000
@@ -63,16 +65,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-: "${SLURM_JOB_ID:?Submit with sbatch, not bash on a login node}"
 : "${FUTURE_INTENT_STATS_DIR:?Export the completed shared single-arm statistics directory}"
 : "${WANDB_API_KEY:?Set your session W&B API Key before submitting}"
 : "${WANDB_ENTITY:?Choose your W&B username or team before submitting}"
 : "${WANDB_PROJECT:?Choose a W&B project before submitting}"
-source "$(ws_find mutil-robots)/load_env.sh"
+if [[ -z ${PROJECT_WS:-} ]] && command -v ws_find >/dev/null; then
+    PROJECT_WS=$(ws_find mutil-robots)
+fi
+export PROJECT_WS="${PROJECT_WS:-/data6/pxb/mutil-robots}"
+standalone_gpus=4,5
+if [[ $FSDP_DEVICES == 4 ]]; then standalone_gpus=0,1,2,3; fi
+source "$PROJECT_WS/code/mutil-robots/scripts/run_context.sh" "$standalone_gpus"
+source "$PROJECT_WS/load_env.sh"
 export PYTHONNOUSERSITE=1
 export PYTHONUNBUFFERED=1
 unset JAX_PLATFORMS
-# Preserve Slurm's CUDA_VISIBLE_DEVICES; both arms share one model sharded over all requested GPUs.
 cd "$PROJECT_WS/code/mutil-robots"
 export FUTURE_DATA_ROOT="$PROJECT_WS/datasets/paper6"
 export FUTURE_DATASET_DIR="$FUTURE_DATA_ROOT/multi_task_combined"
@@ -90,12 +97,14 @@ export WANDB_CONFIG_DIR="$PROJECT_WS/tools/wandb-config"
 export WANDB_DATA_DIR="$PROJECT_WS/cache/wandb-data"
 export WANDB_DISABLE_CODE=true
 unset WANDB_RUN_ID WANDB_RESUME
-EXP_NAME="${CONFIG}_paper6_${MODE}_${SLURM_JOB_ID}"
+EXP_NAME="${CONFIG}_paper6_${MODE}_${RUN_ID}"
 RUN_DIR="$PROJECT_WS/runs/$EXP_NAME"
 test ! -e "$FUTURE_CHECKPOINT_ROOT/$CONFIG/$EXP_NAME"
 mkdir -p "$WANDB_DIR" "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR" "$WANDB_DATA_DIR" "$RUN_DIR"
 
-echo "Node: $(hostname -f); job: $SLURM_JOB_ID; experiment: $EXP_NAME"
+if [[ -z ${SLURM_JOB_ID:-} ]]; then exec > >(tee -a "$RUN_DIR/train.log") 2>&1; fi
+
+echo "Node: $(hostname -f); job: $RUN_ID; experiment: $EXP_NAME"
 echo "Started: $(date -Is); config: $CONFIG; mode: $MODE"
 echo "W&B: $WANDB_ENTITY/$WANDB_PROJECT (configuration, metrics, up to five first-batch camera samples)"
 git rev-parse HEAD | tee "$RUN_DIR/git_commit.txt"

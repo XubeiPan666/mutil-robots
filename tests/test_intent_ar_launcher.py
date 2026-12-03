@@ -27,6 +27,8 @@ def launch(tmp_path):
     workspace = tmp_path / "workspace"
     repo = workspace / "code/mutil-robots"
     repo.mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    shutil.copyfile(SCRIPT.parents[1] / "run_context.sh", repo / "scripts/run_context.sh")
     copied = repo / "train.sh"
     shutil.copyfile(SCRIPT, copied)
     dataset = workspace / "datasets/paper6/multi_task_combined"
@@ -42,6 +44,7 @@ def launch(tmp_path):
     mock.write_text(
         """
 ws_find() { printf '%s\n' "$TEST_WORKSPACE"; }
+if [[ ${TEST_STANDALONE:-} ]]; then unset -f ws_find; export PROJECT_WS="$TEST_WORKSPACE"; fi
 git() { echo mock-git; }
 nvidia-smi() { echo mock-gpu; }
 uv() {
@@ -67,6 +70,8 @@ uv() {
         WANDB_ENTITY="test-team",
         WANDB_PROJECT="test-project",
     )
+
+    env.pop("PROJECT_WS", None)
 
     def run(*args, overrides=None):
         current = {**env, **(overrides or {})}
@@ -132,6 +137,13 @@ def test_invalid_arguments_never_start_training(launch, args):
     result, calls = launch(*args)
     assert result.returncode == 2
     assert not calls
+
+
+def test_standalone_uses_local_id_and_two_shards(launch):
+    result, args = launch("r1", "--smoke", overrides={"SLURM_JOB_ID": "", "TEST_STANDALONE": "1"})
+    assert result.returncode == 0, result.stderr
+    assert "_local_" in args[args.index("--exp-name") + 1]
+    assert args[args.index("--fsdp-devices") + 1] == "2"
 
 
 def test_help_without_cluster(launch):
