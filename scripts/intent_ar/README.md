@@ -280,3 +280,15 @@ JAX_PLATFORMS=cpu uv run --frozen python -m pytest -q \
   tests/test_pi05_intent_ar.py tests/test_intent_ar_policy.py \
   tests/test_intent_ar_assets.py tests/test_single_arm_norm.py
 ```
+
+## amax 单机运行
+
+在工作区配置好 `load_env.sh`、六任务归一化统计及 W&B 凭据后，在训练仓库根目录执行：
+
+```bash
+export PROJECT_WS=/data6/pxb/mutil-robots
+export FUTURE_INTENT_STATS_DIR="$PROJECT_WS/assets/intent_ar_single_arm/paper6_5015188"
+CUDA_VISIBLE_DEVICES=4,5 bash scripts/intent_ar/train.sh r1 --gpus 2
+```
+
+可在 tmux 中执行。双卡默认使用 4、5 号卡，可通过 `CUDA_VISIBLE_DEVICES` 覆盖；单机四卡模式默认 0–3。训练日志写入 `$PROJECT_WS/runs/<实验名>/train.log`。六任务 AE-VLA、π0.5 和 π0 的 `train.sh` 也支持相同的双卡单机启动方式。Alex 的 sbatch 作业继续使用 Slurm 分配的 GPU 和作业号。
