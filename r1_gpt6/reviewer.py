@@ -15,8 +15,8 @@ from .upstream.gate_assessment import GATE_INSTRUCTION
 from .upstream.schema import response_schema
 from .upstream.transport import StdioAppServer
 
-MODEL = "gpt-6-astra"
-EFFORT = "xhigh"
+MODEL = os.environ.get("R1_GPT_MODEL", "gpt-6.2-sol")
+EFFORT = os.environ.get("R1_GPT_EFFORT", "high")
 INSTRUCTIONS = (
     GATE_INSTRUCTION
     + """

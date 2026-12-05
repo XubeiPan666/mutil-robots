@@ -43,7 +43,7 @@ python -m r1_gpt6.rollout --stage correct --condition indomain --seed 1000 --out
 
 条件名为 `indomain`、`reorder`、`sync`、`syncreorder`。官方 clean 脚本在每个条件使用种子 1000 至 1099。B 和 C 的模型、检查点、种子、前缀上限与目标点预算应保持一致。B/C 遇到局部 IK 拒绝会保留现场，统计结果时请同时列出错误局数。
 
-**选择审查方式**。observe、correct、schedule 可以通过 `--reviewer` 选择 GPT 的调用方式。两种方式都发送相同的仿真 RGB、机器人状态、候选轨迹和指令，使用相同的决策格式及 `gpt-6-astra / xhigh`。每局的 `run.json` 记录所选方式。baseline 和 prefix 只运行 R1。
+**选择审查方式**。observe、correct、schedule 可以通过 `--reviewer` 选择 GPT 的调用方式。两种方式都发送相同的仿真 RGB、机器人状态、候选轨迹和指令，使用相同的决策格式。新基准默认使用 `gpt-6.2-sol / high`，每局的 `run.json` 记录实际模型、推理强度和调用方式。复跑历史对照时，在启动评测前设置 `R1_GPT_MODEL=gpt-6-astra` 和 `R1_GPT_EFFORT=xhigh`。baseline 和 prefix 只运行 R1。
 
 - `--reviewer codex` 为默认值。在仿真机启动 `codex app-server`，使用已登录的 ChatGPT 账号及其 Codex 用量。
 - `--reviewer api` 由仿真进程直接请求 OpenAI Responses API，使用环境变量 `OPENAI_API_KEY`。计算节点需要能访问 `api.openai.com`，API 项目需要有模型权限和可用额度。每局使用存储的响应 ID 延续审查上下文。服务错误会中止该局，便于单独统计。
