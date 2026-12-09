@@ -60,8 +60,11 @@ def decision_schema(request):
 
 def review_prompt(request):
     cap = request["prefix_cap"]
+    visible = {key: value for key, value in request.items() if key not in ("condition", "seed")}
+    if request["stage"] != "schedule":
+        visible.pop("phases", None)
     return (f"Choose steps this turn: student 1..{cap}, edit/eef 1..{min(5, cap)}.\n"
-            + json.dumps(request, allow_nan=False))
+            + json.dumps(visible, allow_nan=False))
 
 
 def png(image):

@@ -78,6 +78,7 @@ class Coordinator:
         self.directory = directory
         self.prefix = prefix
         self.condition = condition
+        self.task = "stack_cubes"
         self.seed = seed
         self.arm_factory = arm_factory
         self.previous = None
@@ -104,7 +105,7 @@ class Coordinator:
             request_id=uuid.uuid4().hex,
             step_id=self.index,
             stage=self.stage,
-            task="stack cubes",
+            task=self.task.replace("_", " "),
             condition=self.condition,
             seed=self.seed,
             current_phase=phase,

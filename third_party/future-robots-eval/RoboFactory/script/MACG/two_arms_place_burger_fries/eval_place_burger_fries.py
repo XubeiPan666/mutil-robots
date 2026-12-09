@@ -427,7 +427,7 @@ def get_unified_model_answer(example):
     return result
 
 
-def main(args: Args):
+def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     np.set_printoptions(suppress=True, precision=5)
     verbose = not args.quiet
 
@@ -473,6 +473,8 @@ def main(args: Args):
     if args.robot_uids is not None:
         env_kwargs["robot_uids"] = tuple(args.robot_uids.split(","))
 
+    if hybrid is not None:
+        env_kwargs["max_episode_steps"] = max_sim_steps
     env: BaseEnv = gym.make(env_id, **env_kwargs)
 
     if args.replay_manifest is not None:
@@ -584,6 +586,22 @@ def main(args: Args):
         print(f"Initial phase: {initial_phase}, prompt: {initial_prompt}")
 
     unified_example = get_unified_model_input(raw_obs, init_qpos_0, init_qpos_1, initial_prompt)
+
+    if hybrid is not None:
+        from r1_gpt6.execution import run_episode
+
+        def update_phase(observation, info, chunks):
+            scheduled = get_phase_for_step(chunks, phase_schedule)
+            if phase_detector is None:
+                return scheduled
+            return phase_detector.update(info)
+
+        return run_episode(
+            args, env, planner, env_id, progress_tracker, hybrid,
+            initial_phase, phase_instructions_dict, unified_example, update_phase,
+            get_unified_model_answer, get_unified_model_input, build_prompt_for_phase,
+            waypoint_budget, max_sim_steps,
+        )
 
     start_time = time.time()
 

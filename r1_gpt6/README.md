@@ -91,3 +91,23 @@ CUDA_VISIBLE_DEVICES=4 bash r1_gpt6/eval_stack4000.sh baseline
 ```
 
 纠正组将末尾参数改为 `correct`，运行前在当前终端导出 `xb_OPENAI_API_KEY`。每次评测独立创建输出目录，服务绑定系统分配的回环端口。Alex 继续使用同一脚本通过 sbatch 提交。
+
+## ACG-Bench task selection
+
+Use `python -m r1_gpt6.rollout --help` for the eight task IDs. The default
+is `stack_cubes`. Each task accepts the conditions in the paper's clean
+23-pair table. The upstream `indomain` YAML is also used for the Reference
+condition of the two held-out task families.
+
+With the R1 service running, a one-control-step integration check is:
+
+```bash
+python -m r1_gpt6.rollout --task place_burger_fries --condition sync \
+  --stage correct --reviewer codex --seed 1000 --max-sim-steps 1 \
+  --port 20011 --output /tmp/r1-burger-sync
+```
+
+The outcome of a one-step episode is a startup check, not a success-rate
+measurement. The evaluator retains condition and seed in the local logs.
+The reviewer receives the active per-arm instructions without the condition
+label or seed. Future phase instructions are only available in schedule mode.

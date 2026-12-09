@@ -1,8 +1,11 @@
-"""Run one clean stack-cubes episode with R1 and an optional GPT-6 reviewer."""
+"""Run one clean ACG-Bench episode with R1 and an optional GPT-6 reviewer."""
 
 import argparse
 import base64
+from importlib import import_module
+from tempfile import TemporaryDirectory
 import os
+import shutil
 from pathlib import Path
 import sys
 
@@ -12,6 +15,7 @@ import requests
 from . import R1_CONFIG
 from .controller import CAMERAS, Coordinator, write_json
 from .reviewer import ApiReviewer, CodexReviewer, MODEL, EFFORT, png
+from .tasks import TASKS
 
 
 class R1Client:
@@ -46,6 +50,7 @@ class R1Client:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True, choices=["baseline", "observe", "prefix", "correct", "schedule"])
+    parser.add_argument("--task", choices=TASKS, default="stack_cubes")
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5, help="Fixed length for the pure R1 prefix stage")
@@ -56,6 +61,9 @@ def main():
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
     args = parser.parse_args()
+    task = TASKS[args.task]
+    if args.condition not in task.conditions:
+        parser.error(f"{args.task} supports conditions: {task.conditions}")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be an unsigned 32-bit integer")
     if args.max_sim_steps < 1:
@@ -69,13 +77,15 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     client = R1Client(f"http://127.0.0.1:{args.port}", args.seed)
     reviewer = None
+    reviewer_workspace = None
     try:
         health = client.health_check()
         os.environ["VLA_SERVER_URL"] = client.url
-        sys.path.insert(0, str(factory / "script/MACG/two_arms_stack_cube"))
+        task_dir = f"script/MACG/{task.scene}"
+        sys.path.insert(0, str(factory / task_dir))
         sys.path.insert(0, str(factory))
         os.chdir(factory)
-        import eval_two_arms_stackcube as evaluator
+        evaluator = import_module(task.evaluator)
 
         evaluator.client = client
         uses_gpt = args.stage in ("observe", "correct", "schedule")
@@ -83,6 +93,7 @@ def main():
             out / "run.json",
             dict(
                 stage=args.stage,
+                task=args.task,
                 seed=args.seed,
                 condition=args.condition,
                 policy=health,
@@ -98,15 +109,14 @@ def main():
             if args.reviewer == "api":
                 reviewer = ApiReviewer()
             else:
-                agent_dir = out / "reviewer"
-                agent_dir.mkdir()
-                reviewer = CodexReviewer(agent_dir)
+                reviewer_workspace = TemporaryDirectory(prefix="r1-review-")
+                reviewer = CodexReviewer(reviewer_workspace.name)
         hybrid = Coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed)
-        reversed_order = args.condition in ("reorder", "syncreorder")
+        hybrid.task = args.task
         config = evaluator.Args(
             seed=args.seed,
-            status="two_arms_stack_cube_" + ("21" if reversed_order else "12"),
-            phase_config=f"script/MACG/two_arms_stack_cube/stack_cubes_{args.condition}.yaml",
+            status=task.status(args.condition),
+            phase_config=f"{task_dir}/{args.task}_{args.condition}.yaml",
             sim_backend="cpu",
             record_dir=str(out / "video"),
             quiet=True,
@@ -121,6 +131,11 @@ def main():
     finally:
         if reviewer is not None:
             reviewer.close()
+        if reviewer_workspace is not None:
+            stderr_log = Path(reviewer_workspace.name) / "stderr.log"
+            if stderr_log.is_file():
+                shutil.copyfile(stderr_log, out / "reviewer.stderr.log")
+            reviewer_workspace.cleanup()
         client.session.close()
 
 
