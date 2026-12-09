@@ -46,7 +46,7 @@ def validate_response(response, request, *, cap=None):
     if type(n) is not int or not 1 <= n <= cap:
         raise ValueError(f'Expected 1..{cap} execution steps')
     if mode == 'edit':
-        edited_targets(request['student_eef_trajectory'], n, response['edit'])
+        edited_targets(request['student_eef_trajectory'], n, response['edit'], cap=cap)
     elif mode == 'eef':
         target = response['target']
         p, q = np.asarray(target['position'], float), np.asarray(target['quaternion_wxyz'], float)

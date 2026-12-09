@@ -243,6 +243,8 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
 def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget):
     from r1_gpt6.reviewer import decision_schema, review_prompt
 
+    corrected = budget - 1
+
     class MatchedReview:
         def review(self, request, images):
             assert request["step_limits"] == dict.fromkeys(("student", "edit", "eef"), budget)
@@ -252,7 +254,7 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
             prompt = review_prompt(request)
             assert '"condition":' not in prompt and '"seed":' not in prompt
             response = answer(request)
-            response.update(mode=mode, steps=budget, correct_steps=0 if mode == "student" else 2)
+            response.update(mode=mode, steps=budget, correct_steps=0 if mode == "student" else corrected)
             if mode == "student":
                 response["arm_behavior"] = dict.fromkeys(ARMS, "follow")
             return response
@@ -266,8 +268,9 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
     for i in range(budget):
         coordinator.resolve_waypoint(i, [np.zeros(7), np.zeros(7)])
     if mode != "student":
-        assert not np.array_equal(selected[:2], proposal[:2])
-    np.testing.assert_array_equal(selected[0 if mode == "student" else 2:], proposal[0 if mode == "student" else 2:budget])
+        assert not np.array_equal(selected[:corrected], proposal[:corrected])
+    suffix = 0 if mode == "student" else corrected
+    np.testing.assert_array_equal(selected[suffix:], proposal[suffix:budget])
 
 
 def test_world_frame_bounded_step_tracks_from_measured_joints():

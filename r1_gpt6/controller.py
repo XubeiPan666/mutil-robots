@@ -71,7 +71,7 @@ def apply_decision(req, decision, candidate, arms):
             joint[:] = arm.q[:7]
             grip[:] = req["previous_gripper_command"][name]
         elif mode == "edit":
-            corrections[i] = (arm, edited_targets(path, corrected, local["edit"]))
+            corrections[i] = (arm, edited_targets(path, corrected, local["edit"], cap=cap))
             if local["edit"]["gripper"] != "keep":
                 grip[:] = -1 if local["edit"]["gripper"] == "closed" else 1
         else:
