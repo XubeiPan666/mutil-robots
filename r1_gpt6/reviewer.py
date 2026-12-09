@@ -26,7 +26,7 @@ use the same simulation world frame, metres and wxyz. Joint targets are absolute
 radians. Negative gripper command closes, positive opens. Use only supplied
 RGB images, measurements, instructions and proposal. Do not use tools.
 Review both complete 50-waypoint previews. Choose an integer steps count:
-student 1-15, edit/eef 1-5, always within this request's step_limits for the mode.
+follow the release rule and the step_limits included in each request.
 Each waypoint can require several environment control steps. Compare previous_ images
 (before the preceding action) with current_ images (after it).
 For student use follow/follow. For edit/eef label each arm follow, hold or
@@ -54,6 +54,10 @@ def decision_schema(request):
     phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
     fields["next_phase"] = {"type": "integer", "enum": phases}
     fields["steps"]["maximum"] = request["prefix_cap"]
+    if request.get("release_policy") == "matched50":
+        cap = request["prefix_cap"]
+        fields["steps"]["minimum"] = cap
+        fields["correct_steps"] = {"type": "integer", "minimum": 0, "maximum": cap}
     schema["required"] = list(fields)
     return schema
 
@@ -63,6 +67,12 @@ def review_prompt(request):
     visible = {key: value for key, value in request.items() if key not in ("condition", "seed")}
     if request["stage"] != "schedule":
         visible.pop("phases", None)
+    if request.get("release_policy") == "matched50":
+        return (f"All modes must release exactly {cap} waypoints. For student use correct_steps=0. "
+                f"For edit/eef choose correct_steps from 1 to {cap}. Apply changes only to that prefix; "
+                "the remaining waypoints follow the original R1 joint and gripper targets. "
+                "Consider how the trajectory rejoins the original targets.\n"
+                + json.dumps(visible, allow_nan=False))
     return (f"Choose steps this turn: student 1..{cap}, edit/eef 1..{min(5, cap)}.\n"
             + json.dumps(visible, allow_nan=False))
 

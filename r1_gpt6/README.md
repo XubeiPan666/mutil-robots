@@ -111,3 +111,11 @@ The outcome of a one-step episode is a startup check, not a success-rate
 measurement. The evaluator retains condition and seed in the local logs.
 The reviewer receives the active per-arm instructions without the condition
 label or seed. Future phase instructions are only available in schedule mode.
+
+To match the fixed release length from the earlier Stack Cubes experiment,
+add `--release-policy matched50` to a `--stage correct` rollout for any task.
+GPT reviews the full 50-waypoint candidate and returns `steps` equal to the
+available chunk length, capped by the remaining waypoint budget. It returns
+`correct_steps=0` for student or a positive prefix length for edit/eef.
+The unedited suffix follows the original R1 targets. Environment termination
+and the simulation-step budget can end execution before the chunk is complete.

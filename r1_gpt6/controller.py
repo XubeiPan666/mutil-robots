@@ -31,9 +31,16 @@ def apply_decision(req, decision, candidate, arms):
         raise ValueError("Invalid phase selection")
     if mode not in ("student", "edit", "eef") or set(behaviors) != set(ARMS):
         raise ValueError("Invalid paired action decision")
-    cap = min(15 if mode == "student" else 5, len(candidate), req["remaining_waypoints"])
+    matched = req.get("release_policy") == "matched50"
+    limit = 50 if matched else (15 if mode == "student" else 5)
+    cap = min(limit, len(candidate), req["remaining_waypoints"])
     if type(n) is not int or not 1 <= n <= cap:
         raise ValueError(f"Invalid review mode={mode} steps={n!r} effective_limit={cap}")
+    corrected = decision.get("correct_steps") if matched else (0 if mode == "student" else n)
+    if matched and n != cap:
+        raise ValueError(f"Matched release requires exactly {cap} waypoints")
+    if type(corrected) is not int or not (corrected == 0 if mode == "student" else 1 <= corrected <= n):
+        raise ValueError("Expected zero corrected steps for student or 1..steps for edit/eef")
     if any(b not in ("follow", "hold", "correct") for b in behaviors.values()):
         raise ValueError("Unknown arm behavior")
     if (mode == "student") != all(b == "follow" for b in behaviors.values()):
@@ -50,21 +57,25 @@ def apply_decision(req, decision, candidate, arms):
             "target": decision["target"][name],
         }
         path = req["student_eef_trajectory"][name]
-        validate_response(local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path})
+        local["steps"] = corrected if behavior == "correct" else n
+        validate_response(
+            local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path},
+            cap=cap if matched else None,
+        )
         if stage == "observe" or behavior == "follow":
             continue
         arm = arms[i]
-        joint = output[:, i * 8 : i * 8 + 7]
-        grip = output[:, i * 8 + 7]
+        joint = output[:corrected, i * 8 : i * 8 + 7]
+        grip = output[:corrected, i * 8 + 7]
         if behavior == "hold":
             joint[:] = arm.q[:7]
             grip[:] = req["previous_gripper_command"][name]
         elif mode == "edit":
-            corrections[i] = (arm, edited_targets(path, n, local["edit"]))
+            corrections[i] = (arm, edited_targets(path, corrected, local["edit"]))
             if local["edit"]["gripper"] != "keep":
                 grip[:] = -1 if local["edit"]["gripper"] == "closed" else 1
         else:
-            corrections[i] = (arm, [local["target"]] * n)
+            corrections[i] = (arm, [local["target"]] * corrected)
             grip[:] = -1 if local["target"]["gripper_closed"] else 1
     if stage == "observe":
         return candidate[:req["remaining_waypoints"]], req["current_phase"], corrections
@@ -72,12 +83,13 @@ def apply_decision(req, decision, candidate, arms):
 
 
 class Coordinator:
-    def __init__(self, stage, reviewer, directory, prefix, condition, seed, arm_factory=RobotArm):
+    def __init__(self, stage, reviewer, directory, prefix, condition, seed, arm_factory=RobotArm, *, release_policy=None):
         self.stage = stage
         self.reviewer = reviewer
         self.directory = directory
         self.prefix = prefix
         self.condition = condition
+        self.release_policy = release_policy
         self.task = "stack_cubes"
         self.seed = seed
         self.arm_factory = arm_factory
@@ -127,6 +139,10 @@ class Coordinator:
             current_eef={},
             student_eef_trajectory={},
         )
+        if self.release_policy == "matched50":
+            cap = min(50, remaining, len(candidate))
+            request.update(release_policy=self.release_policy, prefix_cap=cap,
+                           step_limits=dict(student=cap, edit=cap, eef=cap))
         for i, name in enumerate(ARMS):
             request["current_state"][name] = arms[i].q.tolist()
             request["previous_gripper_command"][name] = float(example[f"gripper_position_agent{i}"])
@@ -162,7 +178,8 @@ class Coordinator:
     def resolve_waypoint(self, index, measured_joints):
         """Fill only the corrected joint slots, immediately before this waypoint runs."""
         for i, (arm, targets) in self.corrections.items():
-            self.selected[index, i * 8 : i * 8 + 7] = arm.bounded_step(targets[index], measured_joints[i])
+            if index < len(targets):
+                self.selected[index, i * 8 : i * 8 + 7] = arm.bounded_step(targets[index], measured_joints[i])
 
     def record_execution(self, waypoints, sim_steps, ended, last0, last1, grippers, success, terminated, truncated):
         if self.previous is None:

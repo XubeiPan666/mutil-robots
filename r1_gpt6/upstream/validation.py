@@ -27,7 +27,7 @@ def validate_public_language(response):
         raise ValueError('Public decision and assessment text must be written in English')
 
 
-def validate_response(response, request):
+def validate_response(response, request, *, cap=None):
     if response.get('request_id') != request['request_id']:
         raise ValueError('Response is stale or belongs to another observation')
     if not isinstance(response.get('reason'), str) or not response['reason'].strip():
@@ -41,7 +41,8 @@ def validate_response(response, request):
     if mode == 'stop':
         return
     n = response.get('steps')
-    cap = 15 if mode == 'student' else 5
+    if cap is None:
+        cap = 15 if mode == 'student' else 5
     if type(n) is not int or not 1 <= n <= cap:
         raise ValueError(f'Expected 1..{cap} execution steps')
     if mode == 'edit':

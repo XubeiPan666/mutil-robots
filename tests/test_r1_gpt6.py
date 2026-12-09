@@ -238,6 +238,38 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
     api.close()
 
 
+@pytest.mark.parametrize("mode", ["student", "edit", "eef"])
+@pytest.mark.parametrize("budget", [50, 3])
+def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget):
+    from r1_gpt6.reviewer import decision_schema, review_prompt
+
+    class MatchedReview:
+        def review(self, request, images):
+            assert request["step_limits"] == dict.fromkeys(("student", "edit", "eef"), budget)
+            fields = decision_schema(request)["properties"]
+            assert fields["steps"]["minimum"] == fields["steps"]["maximum"] == budget
+            assert fields["correct_steps"]["maximum"] == budget
+            prompt = review_prompt(request)
+            assert '"condition":' not in prompt and '"seed":' not in prompt
+            response = answer(request)
+            response.update(mode=mode, steps=budget, correct_steps=0 if mode == "student" else 2)
+            if mode == "student":
+                response["arm_behavior"] = dict.fromkeys(ARMS, "follow")
+            return response
+
+    coordinator = Coordinator("correct", MatchedReview(), tmp_path, 5, "sync", 1000,
+                              arm_factory=FakeArm, release_policy="matched50")
+    planner = SimpleNamespace(planner=[None, None], env_agent=[None, None])
+    proposal = candidate()
+    selected = coordinator.select(planner, scene(), proposal, 1, {1: {}}, budget)
+    assert len(selected) == budget
+    for i in range(budget):
+        coordinator.resolve_waypoint(i, [np.zeros(7), np.zeros(7)])
+    if mode != "student":
+        assert not np.array_equal(selected[:2], proposal[:2])
+    np.testing.assert_array_equal(selected[0 if mode == "student" else 2:], proposal[0 if mode == "student" else 2:budget])
+
+
 def test_world_frame_bounded_step_tracks_from_measured_joints():
     base = SimpleNamespace(p=np.array([1.0, 0.5, 0]), q=np.array([0.0, 0, 0, 1]))
 
