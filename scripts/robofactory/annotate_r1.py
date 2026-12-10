@@ -17,148 +17,146 @@ TASK_ARMS = {
 }
 
 
-def annotate(task, actions):
-    count, frames, _ = actions.shape
-    prompts = np.full((count, frames), WAIT, dtype=object)
-    events = []
-    joint_speed = np.linalg.norm(np.diff(actions[..., :7], axis=1, prepend=actions[:, :1, :7]), axis=2)
-    # Ignore small target updates while another arm is moving or releasing.
-    motion = joint_speed > 0.003
-    for arm in actions:
-        change = np.diff(arm[:, -1], prepend=1.0)
-        opening = change > 1e-4
-        closing = change < -1e-4
-        opened = np.flatnonzero(opening & ~np.r_[False, opening[:-1]])
-        closed = np.flatnonzero(closing & ~np.r_[False, closing[:-1]])
-        fully_closed = np.flatnonzero((arm[:, -1] <= -0.95) & np.r_[True, arm[:-1, -1] > -0.95])
-        events.append((opened, closed, fully_closed))
+def annotate(task, actions, commanded):
+    """commanded[i,t] compares the joint target with the measured pre-action joints."""
+    arms, frames, _ = actions.shape
+    if arms != TASK_ARMS[task] or commanded.shape != (arms, frames):
+        raise ValueError("Mismatched arm or time axis")
+    prompts = np.full((arms, frames), WAIT, dtype=object)
+    edges = np.diff(actions[:, :, 7], axis=1, prepend=np.ones((arms, 1)))
 
-    def event(arm, kind):
-        values = events[arm][kind]
-        if not len(values):
-            raise ValueError(f"panda-{arm}: missing {('open', 'close', 'fully closed')[kind]} command")
-        return int(values[0])
+    def ramp(i, closing):
+        changing = edges[i] < -1e-4 if closing else edges[i] > 1e-4
+        indices = np.flatnonzero(changing)
+        if not len(indices) or not np.all(np.diff(indices) == 1):
+            raise ValueError(f"panda-{i}: expected one continuous gripper ramp")
+        return int(indices[0]), int(indices[-1]) + 1
 
-    def motion_start(arm):
-        indices = np.flatnonzero(motion[arm])
-        if not len(indices):
-            raise ValueError(f"panda-{arm}: no moving joint targets")
-        return int(indices[0])
+    def paths(i, start, end, expected):
+        # follow_path starts at measured q(t); subsequent targets differ.
+        # Inactive arms and open/close commands copy q(t) on every step.
+        mask = commanded[i, start:end]
+        changes = np.diff(np.r_[False, mask, False].astype(int))
+        runs = list(zip(start + np.flatnonzero(changes == 1) - 1,
+                        start + np.flatnonzero(changes == -1)))
+        if len(runs) != expected or any(a < start for a, _ in runs):
+            raise ValueError(f"panda-{i} [{start},{end}): expected {expected} paths, got {runs}")
+        return runs
 
-    def put(arm, start, end, prompt):
-        if not 0 <= start <= end <= frames:
-            raise ValueError(f"panda-{arm}: invalid interval {start}:{end}")
-        prompts[arm, start:end] = prompt
+    def label(i, start, end, instruction):
+        if not 0 <= start < end <= frames:
+            raise ValueError(f"panda-{i}: invalid interval {start}:{end}")
+        prompts[i, start:end] = instruction
 
-    def release_end(arm):
-        opened = event(arm, 0)
-        while opened + 1 < frames and actions[arm, opened + 1, -1] > actions[arm, opened, -1] + 1e-4:
-            opened += 1
-        return opened + 1
-
-    def place(arm, start, prompt):
-        end = release_end(arm)
-        put(arm, start, end, prompt)
-        moving = np.flatnonzero(motion[arm, end:])
-        if len(moving):
-            put(arm, end, end + 1 + int(moving[-1]), "Recover.")
-        return end
-
-    def pick(arm, prompt, start=0):
-        end = event(arm, 2) + 1
-        put(arm, start, end, prompt)
-        return end
-
-    if task == "LiftBarrier":
-        for i in range(count):
-            put(i, 0, event(i, 1), "Move to your end of the barrier.")
-            end = pick(i, "Grasp your end of the barrier.", event(i, 1))
-            put(i, end, frames, "Lift your end of the barrier.")
-    elif task == "PickMeat":
-        end = pick(0, "Pick up the meat.")
-        put(0, end, frames, "Lift the meat.")
-    elif task == "StrikeCube":
-        end = pick(0, "Pick up the hammer.")
-        # TOPP slows at the end of the first post-grasp segment (vertical lift).
-        speed = joint_speed[0]
-        peaks = np.flatnonzero(speed[end:] > 0.015) + end
-        valleys = np.flatnonzero((speed[1:-1] <= speed[:-2]) & (speed[1:-1] < speed[2:])) + 1
-        if not len(peaks):
-            raise ValueError("missing hammer lift")
-        valleys = valleys[(valleys > peaks[0]) & (speed[valleys] < 0.003)]
-        if not len(valleys):
-            raise ValueError("missing hammer lift endpoint")
-        strike = int(valleys[0]) + 1
-        put(0, end, strike, "Lift the hammer.")
-        put(0, strike, frames, "Strike the cube with the hammer.")
-    elif task == "PlaceFood":
-        meat = pick(0, "Pick up the meat.")
-        place(0, meat, "Place the meat in the pot.")
-        lid = pick(1, "Grab the lid handle.")
-        moving = np.flatnonzero(motion[1, lid:])
-        if not len(moving):
-            raise ValueError("missing lid lift")
-        hold = lid + int(moving[-1]) + 1
-        put(1, lid, hold, "Lift the lid.")
-        put(1, hold, frames, "Hold the lid open.")
-    elif task == "StackCube":
-        end = pick(0, "Pick up the movable cube.")
-        place(0, end, "Place the movable cube on the other cube.")
-    elif task in ("TwoRobotsStackCube", "ThreeRobotsStackCube"):
-        ready = max(event(i, 2) + 1 for i in range(count))
-        # The last arm lifts with its peers, then holds while the first arm places.
-        first_release = event(0, 0)
-        last_move = np.flatnonzero(motion[-1, ready:first_release])
-        if not len(last_move):
-            raise ValueError("missing shared cube lift")
-        lift_end = ready + int(last_move[-1]) + 1
-        if first_release - lift_end < 3:
-            raise ValueError("missing stationary interval after shared cube lift")
-        previous_release = lift_end
-        colors = ("blue", "green", "red")
-        for i in range(count):
-            cube = f"the {colors[i]} cube"
-            target = "the target marker" if i == 0 else f"the {colors[i - 1]} cube"
-            end = pick(i, f"Pick up {cube}.")
-            put(i, end, lift_end, f"Lift {cube}.")
-            start = previous_release
-            if i:
-                # The preceding arm withdraws before this arm starts placement.
-                moving = np.flatnonzero(motion[i, start:event(i, 0)])
-                if not len(moving):
-                    raise ValueError(f"panda-{i}: missing placement motion")
-                start += int(moving[0])
-                put(i, lift_end, start, f"Hold {cube}.")
-            previous_release = place(i, start, f"Place {cube} on {target}.")
-    elif task in ("PassShoe", "LongPipelineDelivery"):
+    if task in ("PassShoe", "LongPipelineDelivery"):
         order = [0, 1] if task == "PassShoe" else [3, 2, 1, 0]
         for i in order:
+            close, grasped = ramp(i, True)
+            opened, released = ramp(i, False)
+            approach = paths(i, 0, close, 2)[0][0]
+            label(i, approach, grasped, "Pick up the shoe.")
             target = "the target marker" if i == order[-1] else "the next arm's pickup area"
-            start = 0 if i == order[0] else min(motion_start(i), event(i, 1))
-            end = pick(i, "Pick up the shoe.", start)
-            place(i, end, f"Place the shoe at {target}.")
+            label(i, grasped, released, f"Place the shoe at {target}.")
+            if task == "LongPipelineDelivery" or i == 0:
+                start, end = paths(i, released, frames, 1)[0]
+                label(i, start, end, "Recover.")
+    elif task in ("TwoRobotsStackCube", "ThreeRobotsStackCube"):
+        for i in range(arms):
+            cube = ("the blue cube", "the green cube", "the red cube")[i]
+            target = ("the target marker", "the blue cube", "the green cube")[i]
+            _, grasped = ramp(i, True)
+            opened, released = ramp(i, False)
+            lift, place = paths(i, grasped, opened, 2)
+            label(i, 0, grasped, f"Grasp {cube}.")
+            label(i, lift[0], lift[1], f"Lift {cube}.")
+            if place[0] > lift[1]:
+                label(i, lift[1], place[0], f"Hold {cube}.")
+            label(i, place[0], released, f"Place {cube} on {target}.")
+            if i < arms - 1:
+                start, end = paths(i, released, frames, 1)[0]
+                label(i, start, end, "Recover.")
+    elif task == "StackCube":
+        _, grasped = ramp(0, True)
+        _, released = ramp(0, False)
+        label(0, 0, grasped, "Pick up the blue cube.")
+        label(0, grasped, released, "Place the blue cube on the magenta cube.")
+    elif task == "LiftBarrier":
+        for i in range(arms):
+            close, grasped = ramp(i, True)
+            start, end = paths(i, grasped, frames, 1)[0]
+            label(i, 0, close, "Move to your end of the barrier.")
+            label(i, close, grasped, "Grasp your end of the barrier.")
+            label(i, start, end, "Lift your end of the barrier.")
+            label(i, end, frames, "Hold your end of the barrier up.")
+    elif task == "PickMeat":
+        _, grasped = ramp(0, True)
+        label(0, 0, grasped, "Grasp the meat.")
+        label(0, grasped, frames, "Lift the meat.")
+    elif task == "StrikeCube":
+        _, grasped = ramp(0, True)
+        lift, approach, strike = paths(0, grasped, frames, 3)
+        label(0, 0, grasped, "Grasp the hammer.")
+        label(0, lift[0], lift[1], "Lift the hammer.")
+        label(0, approach[0], approach[1], "Position the hammer above the cube.")
+        label(0, strike[0], strike[1], "Strike the cube with the hammer.")
+        label(0, strike[1], frames, "Hold the hammer.")
+    elif task == "PlaceFood":
+        _, meat = ramp(0, True)
+        opened, released = ramp(0, False)
+        _, lid = ramp(1, True)
+        lift, place = paths(0, meat, opened, 2)
+        lid_start, lid_end = paths(1, lid, frames, 1)[0]
+        label(0, 0, meat, "Grasp the meat.")
+        label(0, lift[0], lift[1], "Lift the meat.")
+        label(0, place[0], released, "Place the meat in the pot.")
+        label(0, released, frames, "Keep the gripper open.")
+        label(1, 0, lid, "Grab the lid handle.")
+        label(1, lid_start, lid_end, "Lift the lid.")
+        label(1, lid_end, frames, "Hold the lid open.")
     elif task in ("CameraAlignment", "TakePhoto"):
-        meat = pick(2, "Pick up the meat.")
-        photo = event(3, 1) if task == "TakePhoto" else frames
+        _, grasped = ramp(2, True)
         for i in (0, 1):
-            put(i, 0, meat, "Move to your side of the camera.")
-            put(i, meat, photo, "Lift your side of the camera.")
-            put(i, photo, frames, "Hold your side of the camera.")
-        put(2, meat, photo, "Position the meat in front of the camera.")
-        put(2, photo, frames, "Hold the meat.")
+            _, ready = paths(i, 0, grasped, 1)[0]
+            start, end = paths(i, grasped, frames, 1)[0]
+            label(i, 0, ready, "Move to your side of the camera.")
+            label(i, ready, start, "Hold position at your side of the camera.")
+            label(i, start, end, "Lift your side of the camera.")
+            if end < frames:
+                label(i, end, frames, "Hold your side of the camera.")
+        start, end = paths(2, grasped, frames, 1)[0]
+        label(2, 0, grasped, "Grasp the meat.")
+        label(2, start, end, "Lift the meat." if task == "CameraAlignment"
+              else "Position the meat in front of the camera.")
         if task == "TakePhoto":
-            shutter = event(3, 2) + 1
-            put(3, photo, shutter, "Close the gripper.")
-            put(3, shutter, frames, "Press the camera shutter.")
+            label(2, end, frames, "Hold the meat.")
+            close, closed = ramp(3, True)
+            approach, press = paths(3, closed, frames, 2)
+            label(3, close, closed, "Close the gripper.")
+            label(3, approach[0], approach[1], "Move to the camera shutter.")
+            label(3, press[0], press[1], "Press the camera shutter.")
 
-    if any(" and " in instruction.lower() or "together" in instruction.lower()
-           for instruction in np.unique(prompts)):
-        raise ValueError("Expected one local action per arm")
     boundaries = np.r_[0, np.flatnonzero(np.any(prompts[:, 1:] != prompts[:, :-1], axis=0)) + 1, frames]
-    return [
-        {"start": int(a), "end": int(b), "instructions": prompts[:, a].tolist()}
-        for a, b in zip(boundaries[:-1], boundaries[1:])
-    ]
+    intervals = []
+    for start, end in zip(boundaries[:-1], boundaries[1:]):
+        instructions = prompts[:, start].tolist()
+        intervals.append(dict(start=int(start), end=int(end), instructions=instructions,
+                              prompt=" | ".join(instructions)))
+    return intervals
+
+
+def read_command_mask(trajectory, actions):
+    agent = trajectory["obs/agent"]
+    qpos = [agent["qpos"]] if actions.shape[0] == 1 else [
+        agent[f"panda-{i}/qpos"] for i in range(actions.shape[0])]
+    mask = []
+    for i, q in enumerate(qpos):
+        if q.shape != (actions.shape[1] + 1, 9):
+            raise ValueError(f"panda-{i}: unexpected qpos dimensions {q.shape}")
+        measured = q[:-1, :7]
+        if not np.isfinite(measured).all():
+            raise ValueError(f"panda-{i}: non-finite joint state")
+        mask.append(np.max(np.abs(actions[i, :, :7] - measured), axis=1) > 1e-6)
+    return np.stack(mask)
 
 
 def run(source, output):
@@ -181,7 +179,7 @@ def run(source, output):
                     if (actions.ndim != 3 or actions.shape[0] != arms or not actions.shape[1]
                             or actions.shape[2] != 8 or not np.isfinite(actions).all()):
                         raise ValueError(f"unexpected actions {actions.shape}")
-                    intervals = annotate(task, actions)
+                    intervals = annotate(task, actions, read_command_mask(data[key], actions))
                 except ValueError as exc:
                     rejected[key] = str(exc)
                     continue
