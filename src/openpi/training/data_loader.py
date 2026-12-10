@@ -187,6 +187,11 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    if isinstance(data_config, _config.RoboFactoryDataConfig):
+        from openpi.training.robofactory_dataset import AtomicArmDataset
+
+        return AtomicArmDataset(repo_id, data_config.atomic_annotations, action_horizon)
+
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     lerobot_kwargs = dict(
         delta_timestamps={

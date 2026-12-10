@@ -21,6 +21,7 @@ from openpi.models.pi0_fast import Pi0FASTConfig
 from openpi.models.pi0_multi_agent_attn import Pi0MultiAgentAttnConfig
 from openpi.models.pi0_skill_lora_composer import Pi0SkillLoRAComposerConfig
 from openpi.models.pi05_intent_ar import Pi05IntentARConfig
+from openpi.models.robofactory_r1 import RoboFactoryR1Config
 from openpi.training.weight_loaders import MultiAgentAttnWeightLoader
 from openpi.training.weight_loaders import Pi0SkillLoRAComposerWeightLoader
 import openpi.models.tokenizer as _tokenizer
@@ -695,6 +696,33 @@ class IntentARDataConfig(SimpleDataConfig):
         root = pathlib.Path(self.assets.assets_dir or assets_dirs) / self.assets.asset_id
         check_shared_stats(root, pathlib.Path(self.repo_id), model_config.action_horizon)
         return super().create(assets_dirs, model_config)
+
+
+@dataclasses.dataclass(frozen=True)
+class RoboFactoryDataConfig(DataConfig):
+    atomic_annotations: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class RoboFactoryR1Data(DataConfigFactory):
+    def create(self, assets_dirs, model_config):
+        from openpi.policies.robofactory_policy import SingleArmOutputs
+
+        base = self.create_base_config(assets_dirs, model_config)
+        joints = _transforms.make_bool_mask(7, -1)
+        return dataclasses.replace(
+            base,
+            data_transforms=_transforms.Group(
+                inputs=[_transforms.DeltaActions(joints)],
+                outputs=[_transforms.AbsoluteActions(joints), SingleArmOutputs()],
+            ),
+            model_transforms=_transforms.Group(inputs=[
+                _transforms.ResizeImages(224, 224),
+                _transforms.PadStatesAndActions(model_config.action_dim),
+                _transforms.TokenizePrompt(_tokenizer.PaligemmaTokenizer(model_config.max_token_len),
+                                           discrete_state_input=True),
+            ]),
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4011,6 +4039,27 @@ _CONFIGS = [
         fsdp_devices=4,
         ema_decay=None,
     ),
+    TrainConfig(
+        name="pi05_robofactory_r1_atomic_v2",
+        model=RoboFactoryR1Config(
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+            action_horizon=50, max_token_len=200,
+        ),
+        data=RoboFactoryR1Data(
+            repo_id="robofactory-original/data",
+            base_config=RoboFactoryDataConfig(atomic_annotations="datasets/robofactory_r1_instructions_atomic_v2"),
+            assets=AssetsConfig(asset_id="robofactory_atomic_v2_h50"),
+        ),
+        weight_loader=weight_loaders.Pi05IntentARWeightLoader(_paths.pretrained_params("pi05")),
+        freeze_filter=RoboFactoryR1Config(
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1000, peak_lr=5e-5, decay_steps=200000, decay_lr=5e-5,
+        ),
+        num_train_steps=30000, batch_size=32, log_interval=50, save_interval=5000,
+        keep_period=5000, num_workers=1, fsdp_devices=4, ema_decay=None,
+    ),
     # R2: communication with a fixed agent order.
     TrainConfig(
         name="pi05_intent_ar_r2_comm_fixed_order",
@@ -4120,6 +4169,14 @@ def get_config(config_name: str) -> TrainConfig:
         raise ValueError(f"Config '{config_name}' not found.{closest_str}")
 
     config = _CONFIGS_DICT[config_name]
+    if isinstance(config.data, RoboFactoryR1Data):
+        ws = pathlib.Path(os.environ.get("PROJECT_WS", "."))
+        data = config.data
+        return dataclasses.replace(config, data=dataclasses.replace(
+            data, repo_id=str(ws / "research/per-arm-replanning" / data.repo_id),
+            base_config=dataclasses.replace(data.base_config, atomic_annotations=str(ws / data.base_config.atomic_annotations)),
+            assets=dataclasses.replace(data.assets, assets_dir=str(ws / "assets")),
+        ))
     dataset_dir = os.environ.get("FUTURE_DATASET_DIR")
     assets_dir = os.environ.get("FUTURE_ASSETS_DIR")
     if dataset_dir or assets_dir:
