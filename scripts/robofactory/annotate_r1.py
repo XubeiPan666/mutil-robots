@@ -105,25 +105,36 @@ def annotate(task, actions):
         end = pick(0, "Pick up the movable cube.")
         place(0, end, "Place the movable cube on the other cube.")
     elif task in ("TwoRobotsStackCube", "ThreeRobotsStackCube"):
-        previous_release = 0
+        ready = max(event(i, 2) + 1 for i in range(count))
+        # The last arm lifts with its peers, then holds while the first arm places.
+        first_release = event(0, 0)
+        last_move = np.flatnonzero(motion[-1, ready:first_release])
+        if not len(last_move):
+            raise ValueError("missing shared cube lift")
+        lift_end = ready + int(last_move[-1]) + 1
+        if first_release - lift_end < 3:
+            raise ValueError("missing stationary interval after shared cube lift")
+        previous_release = lift_end
+        colors = ("blue", "green", "red")
         for i in range(count):
-            cube = f"cube {chr(65 + i)}"
-            target = "the target marker" if i == 0 else f"cube {chr(64 + i)}"
+            cube = f"the {colors[i]} cube"
+            target = "the target marker" if i == 0 else f"the {colors[i - 1]} cube"
             end = pick(i, f"Pick up {cube}.")
-            start = max(end, previous_release)
+            put(i, end, lift_end, f"Lift {cube}.")
+            start = previous_release
             if i:
                 # The preceding arm withdraws before this arm starts placement.
                 moving = np.flatnonzero(motion[i, start:event(i, 0)])
                 if not len(moving):
                     raise ValueError(f"panda-{i}: missing placement motion")
                 start += int(moving[0])
-                put(i, end, start, f"Hold {cube}.")
+                put(i, lift_end, start, f"Hold {cube}.")
             previous_release = place(i, start, f"Place {cube} on {target}.")
     elif task in ("PassShoe", "LongPipelineDelivery"):
         order = [0, 1] if task == "PassShoe" else [3, 2, 1, 0]
         for i in order:
             target = "the target marker" if i == order[-1] else "the next arm's pickup area"
-            start = min(motion_start(i), event(i, 1))
+            start = 0 if i == order[0] else min(motion_start(i), event(i, 1))
             end = pick(i, "Pick up the shoe.", start)
             place(i, end, f"Place the shoe at {target}.")
     elif task in ("CameraAlignment", "TakePhoto"):
