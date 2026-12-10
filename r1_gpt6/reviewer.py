@@ -208,7 +208,7 @@ class CodexReviewer:
                 raise RuntimeError("Codex rerouted the requested reviewer model")
             if method in ("item/started", "item/completed"):
                 item = params["item"]
-                if item["type"] not in ("userMessage", "reasoning", "agentMessage"):
+                if item["type"] not in ("userMessage", "reasoning", "agentMessage", "contextCompaction"):
                     raise RuntimeError("Unexpected reviewer operation: " + item["type"])
                 if method == "item/completed" and item["type"] == "agentMessage":
                     answer = item["text"]

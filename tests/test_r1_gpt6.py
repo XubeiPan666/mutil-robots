@@ -306,6 +306,8 @@ def test_codex_multimodal_protocol(tmp_path):
         def __init__(self, argv, cwd):
             self.events = iter(
                 [
+                    {"method": "item/started", "params": {"item": {"type": "contextCompaction"}}},
+                    {"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}},
                     {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "{}"}}},
                     {"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}},
                 ]
