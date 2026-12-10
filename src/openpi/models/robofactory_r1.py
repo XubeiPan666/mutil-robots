@@ -7,6 +7,7 @@ import jax.numpy as jnp
 
 from openpi.models import model
 from openpi.models.pi0_config import Pi0Config
+from openpi.shared import array_typing as at
 from openpi.models.pi05_intent_ar import Pi05IntentAR, Pi05IntentARConfig
 
 VIEWS = ("base_0_rgb", "left_wrist_0_rgb")
@@ -27,8 +28,10 @@ class RoboFactoryR1Config(Pi05IntentARConfig):
 
     def inputs_spec(self, *, batch_size=1):
         obs, actions = Pi0Config.inputs_spec(self, batch_size=batch_size)
-        return dataclasses.replace(obs, images={k: obs.images[k] for k in VIEWS},
-                                   image_masks={k: obs.image_masks[k] for k in VIEWS}), actions
+        with at.disable_typechecking():
+            obs = dataclasses.replace(obs, images={k: obs.images[k] for k in VIEWS},
+                                      image_masks={k: obs.image_masks[k] for k in VIEWS})
+        return obs, actions
 
 
 class RoboFactoryR1(Pi05IntentAR):
