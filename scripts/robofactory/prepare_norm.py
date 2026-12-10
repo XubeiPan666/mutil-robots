@@ -23,9 +23,9 @@ def compute(config):
             targets = ep[f"actions/{arm}" if multi else "actions"][:]
             if q.shape != (n, 9) or targets.shape != (n, 8):
                 raise ValueError(f"Dataset/annotation length mismatch: {row['source']} {row['episode']} {arm}")
-            state = np.column_stack([q[:, :7], q[:, 7:9].sum(axis=1)])
-            chunks = targets[chunk_indices]
-            chunks[:, :, :7] -= q[:, None, :7]
+            state = np.column_stack([q[:, :7], q[:, 7:9].sum(axis=1)]).astype(np.float32)
+            chunks = targets[chunk_indices].astype(np.float32)
+            chunks[:, :, :7] -= state[:, None, :7]
             if not np.isfinite(chunks).all() or not np.isfinite(state).all():
                 raise ValueError(f"Nonfinite control data: {row['source']} {row['episode']} {arm}")
             state_stats.update(state)
