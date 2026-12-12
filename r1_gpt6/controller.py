@@ -99,6 +99,9 @@ class Coordinator:
         self.next_phase = None
         self.corrections = {}
 
+    def needs_r1(self):
+        return True
+
     def select(self, planner, example, candidate, phase, phases, remaining=1500, *,
                sim_step=0, max_sim_steps=4000, control_freq=20):
         candidate = np.asarray(candidate)

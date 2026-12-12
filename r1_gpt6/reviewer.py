@@ -84,7 +84,7 @@ def png(image):
 
 
 class ApiReviewer:
-    def __init__(self, timeout=300):
+    def __init__(self, timeout=300, *, instructions=INSTRUCTIONS):
         key = os.environ.get("OPENAI_API_KEY", "").strip()
         if not key:
             raise RuntimeError("--reviewer api requires OPENAI_API_KEY in the evaluation environment")
@@ -96,10 +96,14 @@ class ApiReviewer:
         self.session = requests.Session()
         self.session.auth = bearer_auth
         self.timeout = timeout
+        self.instructions = instructions
         self.previous_response_id = None
 
     def review(self, request, images):
-        content = [{"type": "input_text", "text": review_prompt(request)}]
+        return self.review_content(review_prompt(request), images, decision_schema(request))
+
+    def review_content(self, prompt, images, schema):
+        content = [{"type": "input_text", "text": prompt}]
         for label, data in images.items():
             content.append({"type": "input_text", "text": label})
             image_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
@@ -107,10 +111,10 @@ class ApiReviewer:
         payload = dict(
             model=MODEL,
             reasoning={"effort": EFFORT},
-            instructions=INSTRUCTIONS,
+            instructions=self.instructions,
             input=[{"role": "user", "content": content}],
             text={"format": {"type": "json_schema", "name": "r1_decision", "strict": True,
-                             "schema": decision_schema(request)}},
+                             "schema": schema}},
             store=True,
         )
         if self.previous_response_id:
@@ -140,7 +144,7 @@ class ApiReviewer:
 
 
 class CodexReviewer:
-    def __init__(self, directory, timeout=300, factory=StdioAppServer):
+    def __init__(self, directory, timeout=300, factory=StdioAppServer, *, instructions=INSTRUCTIONS):
         self.cwd = Path(directory).resolve()
         self.timeout = timeout
         self.rpc = factory([shutil.which("codex") or "codex", "app-server", "--stdio"], self.cwd)
@@ -165,7 +169,7 @@ class CodexReviewer:
                     sandbox="read-only",
                     approvalPolicy="never",
                     allowProviderModelFallback=False,
-                    developerInstructions=INSTRUCTIONS,
+                    developerInstructions=instructions,
                 ),
                 timeout,
             )
@@ -183,14 +187,17 @@ class CodexReviewer:
             raise
 
     def review(self, request, images):
-        content = [{"type": "text", "text": review_prompt(request)}]
+        return self.review_content(review_prompt(request), images, decision_schema(request))
+
+    def review_content(self, prompt, images, schema):
+        content = [{"type": "text", "text": prompt}]
         for label, data in images.items():
             content.append({"type": "text", "text": label})
             content.append({"type": "image", "url": "data:image/png;base64," + base64.b64encode(data).decode("ascii")})
         start = self.rpc.request(
             "turn/start",
             dict(
-                threadId=self.thread, model=MODEL, effort=EFFORT, input=content, outputSchema=decision_schema(request)
+                threadId=self.thread, model=MODEL, effort=EFFORT, input=content, outputSchema=schema
             ),
             self.timeout,
         )

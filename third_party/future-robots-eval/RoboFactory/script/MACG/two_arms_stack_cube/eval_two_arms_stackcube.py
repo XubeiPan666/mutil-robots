@@ -34,12 +34,13 @@ from script.MACG.eval_common.eval_hooks import (
 # ==========================
 SERVER_URL = os.getenv("VLA_SERVER_URL", "http://localhost:20020")
 client = OpenPIClient(SERVER_URL)
-print("=== Checking unified model server status ===")
-try:
-    health = client.health_check()
-    print(f"Server health: {health}")
-except Exception as e:
-    print(f"Failed to connect to server at {SERVER_URL}: {e}")
+if __name__ == "__main__":
+    print("=== Checking unified model server status ===")
+    try:
+        health = client.health_check()
+        print(f"Server health: {health}")
+    except Exception as e:
+        print(f"Failed to connect to server at {SERVER_URL}: {e}")
 
 
 def _to_bool_flag(value) -> bool:
@@ -600,6 +601,7 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     start_time = time.time()
 
     cnt = 0
+    r1_predictions = 0
     consumed = 0
     total_sim_steps = 0
     success_flag = False
@@ -621,10 +623,13 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
             break
 
         cnt += 1
-        infer_result = get_unified_model_answer(unified_example)
-        action_array = np.asarray(infer_result['actions'])
+        action_array = None
+        if hybrid is None or hybrid.needs_r1():
+            infer_result = get_unified_model_answer(unified_example)
+            action_array = np.asarray(infer_result['actions'])
+            r1_predictions += 1
         if hybrid is not None:
-            if action_array.shape != (50, 16):
+            if action_array is not None and action_array.shape != (50, 16):
                 raise ValueError(f"Unexpected R1 chunk {action_array.shape}")
             remaining = waypoint_budget - consumed
             action_array = hybrid.select(
@@ -752,7 +757,9 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     )
     if hybrid is not None:
         metrics.update(end_reason=end_reason, sim_steps=total_sim_steps, max_sim_steps=max_sim_steps,
-                       policy_waypoints=consumed, max_waypoints=waypoint_budget, r1_predictions=cnt)
+                       policy_waypoints=consumed, max_waypoints=waypoint_budget, r1_predictions=r1_predictions)
+        if hybrid.stage == "generate":
+            metrics["gpt_calls"] = hybrid.index
     emit_metrics_line(metrics)
     env.close()
     if record_dir:

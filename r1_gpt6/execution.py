@@ -1,4 +1,4 @@
-"""Execute reviewed R1 chunks while retaining the evaluator's phase and scoring logic."""
+"""Execute policy chunks while retaining the evaluator's phase and scoring logic."""
 
 import numpy as np
 
@@ -29,8 +29,10 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
     end_reason = None
     try:
         while end_reason is None:
-            candidate = np.asarray(infer(example)["actions"])
-            predictions += 1
+            candidate = None
+            if hybrid.needs_r1():
+                candidate = np.asarray(infer(example)["actions"])
+                predictions += 1
             selected = hybrid.select(
                 planner, example, candidate, phase, phases, waypoint_budget - waypoints,
                 sim_step=steps, max_sim_steps=max_sim_steps, control_freq=env.unwrapped.control_freq,
@@ -89,10 +91,12 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
             tracker, task_success=end_reason == "success",
             seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
             env_id=env_id, status=args.status, phase_config=args.phase_config,
-            policy_steps=predictions,
+            policy_steps=hybrid.index if hybrid.stage == "generate" else predictions,
         )
         metrics.update(end_reason=end_reason, sim_steps=steps, max_sim_steps=max_sim_steps,
                        policy_waypoints=waypoints, max_waypoints=waypoint_budget, r1_predictions=predictions)
+        if hybrid.stage == "generate":
+            metrics["gpt_calls"] = hybrid.index
         return metrics
     finally:
         env.close()

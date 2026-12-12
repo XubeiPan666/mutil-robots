@@ -1,4 +1,4 @@
-"""Run one clean ACG-Bench episode with R1 and an optional GPT-6 reviewer."""
+"""Run one clean ACG-Bench episode with R1, an optional GPT reviewer, or GPT alone."""
 
 import argparse
 import base64
@@ -14,7 +14,8 @@ import requests
 
 from . import R1_CONFIG
 from .controller import CAMERAS, Coordinator, write_json
-from .reviewer import ApiReviewer, CodexReviewer, MODEL, EFFORT, png
+from .generate import GENERATION_INSTRUCTIONS, GENERATION_TIMEOUT, GenerationController, MAX_WAYPOINTS_PER_TURN
+from .reviewer import ApiReviewer, CodexReviewer, INSTRUCTIONS, MODEL, EFFORT, png
 from .tasks import TASKS
 
 
@@ -49,7 +50,8 @@ class R1Client:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", required=True, choices=["baseline", "observe", "prefix", "correct", "schedule"])
+    parser.add_argument("--stage", required=True,
+                        choices=["baseline", "observe", "prefix", "correct", "schedule", "generate"])
     parser.add_argument("--task", choices=TASKS, default="stack_cubes")
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
     parser.add_argument("--release-policy", choices=["matched50"],
@@ -79,12 +81,12 @@ def main():
     factory = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    client = R1Client(f"http://127.0.0.1:{args.port}", args.seed)
+    generates = args.stage == "generate"
+    client = None if generates else R1Client(f"http://127.0.0.1:{args.port}", args.seed)
     reviewer = None
     reviewer_workspace = None
     try:
-        health = client.health_check()
-        os.environ["VLA_SERVER_URL"] = client.url
+        health = client.health_check() if client is not None else None
         task_dir = f"script/MACG/{task.scene}"
         sys.path.insert(0, str(factory / task_dir))
         sys.path.insert(0, str(factory))
@@ -92,7 +94,7 @@ def main():
         evaluator = import_module(task.evaluator)
 
         evaluator.client = client
-        uses_gpt = args.stage in ("observe", "correct", "schedule")
+        uses_gpt = generates or args.stage in ("observe", "correct", "schedule")
         write_json(
             out / "run.json",
             dict(
@@ -108,15 +110,19 @@ def main():
                 prefix=args.prefix if args.stage == "prefix" else None,
                 max_sim_steps=args.max_sim_steps,
                 max_waypoints=args.max_waypoints,
+                max_generated_waypoints=MAX_WAYPOINTS_PER_TURN if generates else None,
             ),
         )
         if uses_gpt:
+            instructions = GENERATION_INSTRUCTIONS if generates else INSTRUCTIONS
+            timeout = GENERATION_TIMEOUT if generates else 300
             if args.reviewer == "api":
-                reviewer = ApiReviewer()
+                reviewer = ApiReviewer(timeout=timeout, instructions=instructions)
             else:
                 reviewer_workspace = TemporaryDirectory(prefix="r1-review-")
-                reviewer = CodexReviewer(reviewer_workspace.name)
-        hybrid = Coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
+                reviewer = CodexReviewer(reviewer_workspace.name, timeout=timeout, instructions=instructions)
+        coordinator = GenerationController if generates else Coordinator
+        hybrid = coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
                              release_policy=args.release_policy)
         hybrid.task = args.task
         config = evaluator.Args(
@@ -130,7 +136,9 @@ def main():
             timeout_s=float("inf"),
         )
         metrics = evaluator.main(config, hybrid=hybrid, waypoint_budget=args.max_waypoints, max_sim_steps=args.max_sim_steps)
-        write_json(out / "metrics.json", metrics)
+        metrics_pending = out / "metrics.json.tmp"
+        write_json(metrics_pending, metrics)
+        metrics_pending.replace(out / "metrics.json")
     except Exception as exc:
         write_json(out / "error.json", dict(type=type(exc).__name__, detail=str(exc)))
         raise
@@ -142,7 +150,8 @@ def main():
             if stderr_log.is_file():
                 shutil.copyfile(stderr_log, out / "reviewer.stderr.log")
             reviewer_workspace.cleanup()
-        client.session.close()
+        if client is not None:
+            client.session.close()
 
 
 if __name__ == "__main__":

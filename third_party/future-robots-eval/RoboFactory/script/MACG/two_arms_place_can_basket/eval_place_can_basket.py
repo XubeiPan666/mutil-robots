@@ -35,12 +35,13 @@ from script.MACG.eval_common.eval_hooks import (
 # ==========================
 SERVER_URL = os.getenv("VLA_SERVER_URL", "http://localhost:20020")
 client = OpenPIClient(SERVER_URL)
-print("=== Checking unified model server status ===")
-try:
-    health = client.health_check()
-    print(f"Server health: {health}")
-except Exception as e:
-    print(f"Failed to connect to server at {SERVER_URL}: {e}")
+if __name__ == "__main__":
+    print("=== Checking unified model server status ===")
+    try:
+        health = client.health_check()
+        print(f"Server health: {health}")
+    except Exception as e:
+        print(f"Failed to connect to server at {SERVER_URL}: {e}")
 
 
 def _to_bool_flag(value) -> bool:

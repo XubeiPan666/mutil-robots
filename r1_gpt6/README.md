@@ -119,3 +119,28 @@ available chunk length, capped by the remaining waypoint budget. It returns
 `correct_steps=0` for student or a positive prefix length for edit/eef.
 The unedited suffix follows the original R1 targets. Environment termination
 and the simulation-step budget can end execution before the chunk is complete.
+
+## Pure GPT evaluation
+
+After activating the simulation environment, run from the research checkout.
+`generate` uses the two current arm instructions, camera views, measured joint
+and TCP state, and the previous execution record. GPT chooses 1–50 paired TCP
+waypoints each turn, capped by the remaining waypoint budget. The simulator
+converts those targets to joint commands and observes again after execution.
+This stage requires the simulation assets and the selected GPT backend. It does
+not require an R1 process, checkpoint, or port. The default is Codex with
+`gpt-6.2-sol` at `high` and a 4000-control-step budget.
+
+```bash
+python -m r1_gpt6.rollout --stage generate --task stack_cubes --condition indomain \
+  --seed 1000 --output /tmp/gpt-stack-1000
+python -m r1_gpt6.generate_batch --output /tmp/gpt-acg-batch \
+  --tasks stack_cubes push_cubes --conditions indomain --episodes 2 --workers 2
+python -m r1_gpt6.generate_batch --output /tmp/gpt-acg-batch --report-only
+```
+
+Omit task and condition filters to use all 23 supported pairs. Rerun the same
+batch command to resume. It skips scored episodes and keeps earlier logs for
+failed attempts. Workers share the selected simulation GPU and GPT backend.
+`metrics.json` records `gpt_calls`, `r1_predictions`, and the numbers of policy
+waypoints and simulation control steps.
