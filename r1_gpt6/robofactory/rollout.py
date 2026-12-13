@@ -52,7 +52,14 @@ def commands(plan, q, goal, dt):
     joints = plan.bounded_step(dict(position=goal[:3], quaternion_wxyz=goal[3:7]), q)
     if np.allclose(joints, q, atol=1e-6):
         return [np.r_[joints, goal[7]]]
-    _, path, *_ = plan.planner.TOPP(np.vstack([q, joints]), dt, verbose=False)
+    try:
+        _, path, *_ = plan.planner.TOPP(np.vstack([q, joints]), dt, verbose=False)
+    except RuntimeError as exc:
+        if "Fail to parameterize path" not in str(exc):
+            raise
+        # As in ACG, use the already bounded joint target when TOPP cannot interpolate.
+        print("TOPP fallback to bounded target", flush=True)
+        path = None
     if path is None or not len(path):
         path = [joints]
     return [np.r_[point, goal[7]] for point in path]
