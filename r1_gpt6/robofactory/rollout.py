@@ -16,6 +16,13 @@ from ..upstream.transport import StdioAppServer
 from .generate import PROMPT, schema, validate
 from .tasks import TASKS
 
+RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
+
+
+def sensor_size(resolution):
+    width, height = map(int, resolution.split("x"))
+    return dict(width=width, height=height)
+
 
 class Meter(StdioAppServer):
     total = None
@@ -92,6 +99,9 @@ def run(env, args, writer, reviewer):
         frames = {k: v["rgb"][0].cpu().numpy().copy() for k, v in obs["sensor_data"].items()}
         if len(frames) != (1 if n == 1 else n + 1):
             raise ValueError("Unexpected camera layout")
+        size = sensor_size(args.resolution)
+        if any(frame.shape != (size["height"], size["width"], 3) for frame in frames.values()):
+            raise ValueError(f"Unexpected sensor shapes: {[f.shape for f in frames.values()]}")
         images = {k: png(v) for k, v in frames.items()}
         for k, data in images.items():
             (folder / (k + ".png")).write_bytes(data)
@@ -167,6 +177,7 @@ def main():
     parser.add_argument("task", choices=TASKS)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=1000)
+    parser.add_argument("--resolution", choices=RESOLUTIONS, default=RESOLUTIONS[0])
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     started = time.monotonic()
@@ -177,19 +188,21 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=False)
     meta = dict(task=args.task, seed=args.seed, model=MODEL, effort=EFFORT, smoke=args.smoke,
+                resolution=args.resolution,
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     env = gym.make(args.task + "-rf", config=os.path.abspath(f"robofactory/configs/table/{config}.yaml"),
                    obs_mode="rgb", control_mode="pd_joint_pos", render_mode="rgb_array", reward_mode="none",
-                   sim_backend="cpu", render_backend="cuda:0")
+                   sensor_configs=sensor_size(args.resolution), sim_backend="cpu", render_backend="cuda:0")
     reviewer = None
     try:
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
         if not args.smoke:
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=PROMPT)
-        with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq) as writer:
+        with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq,
+                                macro_block_size=2) as writer:
             metrics = run(env, args, writer, reviewer)
         write_json(args.output / "metrics.json", dict(**meta, **metrics, seconds=time.monotonic()-started))
     finally:
