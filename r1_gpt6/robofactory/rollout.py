@@ -70,7 +70,8 @@ def run(env, args, writer, reviewer):
         raise RuntimeError("Arm layout mismatch")
     solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                           base_pose=[a.robot.pose for a in agents])
-    limit = env.spec.max_episode_steps
+    from mani_skill.utils.registration import REGISTERED_ENVS
+    limit = REGISTERED_ENVS[args.task + "-rf"].max_episode_steps
     dt = 1 / base.control_freq
     previous, old, end = None, {}, None
     steps = calls = count = 0
