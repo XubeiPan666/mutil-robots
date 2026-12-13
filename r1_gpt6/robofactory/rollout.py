@@ -81,7 +81,7 @@ def run(env, args, writer, reviewer):
     limit = REGISTERED_ENVS[args.task + "-rf"].max_episode_steps
     dt = 1 / base.control_freq
     previous, old, end = None, {}, None
-    steps = calls = count = 0
+    steps = calls = count = retries = 0
     wait = 0.
     while not end:
         folder = args.output / f"decision_{calls:04d}"
@@ -113,7 +113,21 @@ def run(env, args, writer, reviewer):
             write_json(folder / "usage.json", dict(total=reviewer.rpc.total, limits=reviewer.rpc.limits))
         calls += 1
         write_json(folder / "review.json", reply)
-        chunk = validate(reply["points"], n, cap)
+        for retry in range(3):
+            try:
+                chunk = validate(reply["points"], n, cap)
+                break
+            except ValueError as exc:
+                if args.smoke or retry == 2:
+                    raise
+                # Keep the same observation. Never apply malformed commands.
+                prompt = f"{exc}. Nothing executed. Return corrected points for the same observation. Use unit wxyz quaternions and grippers in [-1,1]."
+                start = time.monotonic()
+                reply = reviewer.review_content(prompt, {}, schema(n, cap))
+                wait += time.monotonic() - start
+                retries += 1
+                write_json(folder / f"retry_{retry+1}.json", reply)
+                write_json(folder / "usage.json", dict(total=reviewer.rpc.total, limits=reviewer.rpc.limits))
         before = steps
         issued = []
         for targets in chunk:
@@ -144,7 +158,7 @@ def run(env, args, writer, reviewer):
         write_json(folder / "execution.json", previous)
         old = images
     return dict(success=end == "success", reason=end, steps=steps, limit=limit, waypoints=count,
-                calls=0 if args.smoke else calls, wait_s=wait, r1_predictions=0,
+                calls=0 if args.smoke else calls + retries, retries=retries, wait_s=wait, r1_predictions=0,
                 tokens=None if args.smoke else reviewer.rpc.total)
 
 
