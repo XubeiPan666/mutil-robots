@@ -1,0 +1,180 @@
+"""Single seed rollout. Run from the original upstream RoboFactory checkout."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+import numpy as np
+
+from ..controller import write_json
+from ..kinematics import RobotArm, pose
+from ..reviewer import CodexReviewer, EFFORT, MODEL, png
+from ..upstream.transport import StdioAppServer
+from .generate import PROMPT, schema, validate
+from .tasks import TASKS
+
+
+class Meter(StdioAppServer):
+    total = None
+    limits = None
+
+    def next_message(self, timeout):
+        msg = super().next_message(timeout)
+        params = msg.get("params", {})
+        if msg.get("method") == "thread/tokenUsage/updated":
+            self.total = params["tokenUsage"]["total"]
+        if msg.get("method") == "account/rateLimits/updated":
+            self.limits = params["rateLimits"]
+        return msg
+
+
+def device():
+    uuid = os.environ["CUDA_VISIBLE_DEVICES"]
+    if not re.fullmatch("GPU-[a-f0-9-]{36}", uuid):
+        raise RuntimeError("Select exactly one GPU by UUID")
+    row = subprocess.check_output(["nvidia-smi", "-i", uuid, "--query-gpu=name,pci.bus_id,uuid",
+                                   "--format=csv,noheader"], text=True)
+    name, pci, actual = row.strip().split(", ")
+    if name != "NVIDIA GeForce RTX 3090" or uuid != actual:
+        raise RuntimeError(row)
+    import sapien
+    import torch
+    if (torch.cuda.device_count() != 1 or str(torch.cuda.get_device_properties(0).uuid) != uuid[4:]
+            or sapien.Device("cuda:0").pci_string.lower() != pci[-12:].lower()):
+        raise RuntimeError("Device mapping mismatch")
+    return pci[-12:].lower()
+
+
+def commands(plan, q, goal, dt):
+    joints = plan.bounded_step(dict(position=goal[:3], quaternion_wxyz=goal[3:7]), q)
+    if np.allclose(joints, q, atol=1e-6):
+        return [np.r_[joints, goal[7]]]
+    _, path, *_ = plan.planner.TOPP(np.vstack([q, joints]), dt, verbose=False)
+    if path is None or not len(path):
+        path = [joints]
+    return [np.r_[point, goal[7]] for point in path]
+
+
+def run(env, args, writer, reviewer):
+    from robofactory.planner.motionplanner import PandaArmMotionPlanningSolver
+
+    n, goal = TASKS[args.task]
+    obs, _ = env.reset(seed=args.seed)
+    base = env.unwrapped
+    agents = base.agent.agents if n > 1 else [base.agent]
+    names = [f"panda-{i}" for i in range(n)]
+    if len(agents) != n or (n > 1 and set(env.action_space.spaces) != set(names)):
+        raise RuntimeError("Arm layout mismatch")
+    solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
+                                          base_pose=[a.robot.pose for a in agents])
+    limit = env.spec.max_episode_steps
+    dt = 1 / base.control_freq
+    previous, old, end = None, {}, None
+    steps = calls = count = 0
+    wait = 0.
+    while not end:
+        folder = args.output / f"decision_{calls:04d}"
+        folder.mkdir()
+        arms = [RobotArm(p, a) for p, a in zip(solver.planner, agents)]
+        state = {key: dict(q=arm.q.tolist(), tcp=pose(arm.measured), base=pose(arm.base))
+                 for key, arm in zip(names, arms)}
+        frames = {k: v["rgb"][0].cpu().numpy().copy() for k, v in obs["sensor_data"].items()}
+        if len(frames) != (1 if n == 1 else n + 1):
+            raise ValueError("Unexpected camera layout")
+        images = {k: png(v) for k, v in frames.items()}
+        for k, data in images.items():
+            (folder / (k + ".png")).write_bytes(data)
+        cap = min(50, limit - steps)
+        req = dict(goal=goal, arm_order=names, current_state=state, previous=previous,
+                   sim_step=steps, max_sim_steps=limit, remaining_sim_steps=limit-steps,
+                   control_dt=dt, max_points=cap)
+        write_json(folder / "request.json", req)
+        if args.smoke:
+            point = np.concatenate([np.r_[arm.measured[:3, 3] + [0, 0, .005],
+                                          pose(arm.measured)["quaternion_wxyz"], 1.] for arm in arms])
+            reply = dict(points=[point.tolist()])
+        else:
+            payload = {"previous_" + k: v for k, v in old.items()}
+            payload.update({"current_" + k: v for k, v in images.items()})
+            start = time.monotonic()
+            reply = reviewer.review_content(json.dumps(req, allow_nan=False), payload, schema(n, cap))
+            wait += time.monotonic() - start
+            write_json(folder / "usage.json", dict(total=reviewer.rpc.total, limits=reviewer.rpc.limits))
+        calls += 1
+        write_json(folder / "review.json", reply)
+        chunk = validate(reply["points"], n, cap)
+        before = steps
+        issued = []
+        for targets in chunk:
+            paths = [commands(arm, np.asarray(a.robot.get_qpos()).reshape(9)[:7], target, dt)
+                     for arm, a, target in zip(arms, agents, targets)]
+            count += 1
+            issued.append(targets[:, 7].tolist())
+            for j in range(max(map(len, paths))):
+                action = [p[min(j, len(p)-1)].astype(np.float32) for p in paths]
+                obs, _, terminated, truncated, info = env.step(dict(zip(names, action)) if n > 1 else action[0])
+                steps += 1
+                camera = "head_camera_global" if n > 1 else "head_camera"
+                writer.append_data(obs["sensor_data"][camera]["rgb"][0].cpu().numpy())
+                if bool(info["success"]):
+                    end = "success"
+                elif terminated:
+                    end = "terminated"
+                elif truncated or steps >= limit:
+                    end = "timeout"
+                elif args.smoke:
+                    end = "smoke"
+                if end:
+                    break
+            if end:
+                break
+        previous = dict(state_before=state, executed_points=len(issued), grippers=issued,
+                        control_steps=steps-before, end=end)
+        write_json(folder / "execution.json", previous)
+        old = images
+    return dict(success=end == "success", reason=end, steps=steps, limit=limit, waypoints=count,
+                calls=0 if args.smoke else calls, wait_s=wait, r1_predictions=0,
+                tokens=None if args.smoke else reviewer.rpc.total)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("task", choices=TASKS)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--seed", type=int, default=1000)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    started = time.monotonic()
+    pci = device()
+    import gymnasium as gym
+    import imageio.v2 as imageio
+    import robofactory  # noqa: F401
+
+    args.output.mkdir(parents=True, exist_ok=False)
+    meta = dict(task=args.task, seed=args.seed, model=MODEL, effort=EFFORT, smoke=args.smoke,
+                pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
+    write_json(args.output / "run.json", meta)
+    config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
+    env = gym.make(args.task + "-rf", config=os.path.abspath(f"robofactory/configs/table/{config}.yaml"),
+                   obs_mode="rgb", control_mode="pd_joint_pos", render_mode="rgb_array", reward_mode="none",
+                   sim_backend="cpu", render_backend="cuda:0")
+    reviewer = None
+    try:
+        if env.unwrapped._render_device.pci_string.lower() != pci:
+            raise RuntimeError("Wrong render device")
+        if not args.smoke:
+            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=PROMPT)
+        with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq) as writer:
+            metrics = run(env, args, writer, reviewer)
+        write_json(args.output / "metrics.json", dict(**meta, **metrics, seconds=time.monotonic()-started))
+    finally:
+        if reviewer:
+            reviewer.close()
+        env.close()
+
+
+if __name__ == "__main__":
+    main()
