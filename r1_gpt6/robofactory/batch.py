@@ -17,6 +17,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("root", type=Path)
     p.add_argument("--smoke", action="store_true")
+    p.add_argument("--wrist-camera", action="store_true")
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--resolutions", nargs="+", choices=RESOLUTIONS)
     p.add_argument("--gpus", nargs="+", required=True)
@@ -26,7 +27,8 @@ def main():
     sizes = args.resolutions or [RESOLUTIONS[0]]
     if len(set(sizes)) != len(sizes):
         p.error("Duplicate resolutions")
-    roots = {size: args.root.resolve() / (size if args.resolutions else "") /
+    parent = args.root.resolve() / ("wrist" if args.wrist_camera else "")
+    roots = {size: parent / (size if args.resolutions or args.wrist_camera else "") /
              ("smoke" if args.smoke else "live") / str(args.seed) for size in sizes}
     for root in roots.values():
         root.mkdir(parents=True, exist_ok=True)
@@ -49,6 +51,8 @@ def main():
                    str(attempt / "episode"), "--seed", str(args.seed), "--resolution", size]
             if args.smoke:
                 cmd.append("--smoke")
+            if args.wrist_camera:
+                cmd.append("--wrist-camera")
             print(f"START {task} {size} {uuid}", flush=True)
             with (attempt / "run.log").open("w") as log:
                 result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,

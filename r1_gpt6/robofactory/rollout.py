@@ -15,6 +15,7 @@ from ..reviewer import CodexReviewer, EFFORT, MODEL, png
 from ..upstream.transport import StdioAppServer
 from .generate import PROMPT, schema, validate
 from .tasks import TASKS
+from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
 RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
 
@@ -97,8 +98,8 @@ def run(env, args, writer, reviewer):
         state = {key: dict(q=arm.q.tolist(), tcp=pose(arm.measured), base=pose(arm.base))
                  for key, arm in zip(names, arms)}
         frames = {k: v["rgb"][0].cpu().numpy().copy() for k, v in obs["sensor_data"].items()}
-        if len(frames) != (1 if n == 1 else n + 1):
-            raise ValueError("Unexpected camera layout")
+        if set(frames) != camera_names(n, args.wrist_camera):
+            raise ValueError(f"Unexpected camera layout: {list(frames)}")
         size = sensor_size(args.resolution)
         if any(frame.shape != (size["height"], size["width"], 3) for frame in frames.values()):
             raise ValueError(f"Unexpected sensor shapes: {[f.shape for f in frames.values()]}")
@@ -179,6 +180,7 @@ def main():
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--resolution", choices=RESOLUTIONS, default=RESOLUTIONS[0])
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--wrist-camera", action="store_true")
     args = parser.parse_args()
     started = time.monotonic()
     pci = device()
@@ -188,19 +190,21 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=False)
     meta = dict(task=args.task, seed=args.seed, model=MODEL, effort=EFFORT, smoke=args.smoke,
-                resolution=args.resolution,
+                resolution=args.resolution, wrist_camera=args.wrist_camera,
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
-    env = gym.make(args.task + "-rf", config=os.path.abspath(f"robofactory/configs/table/{config}.yaml"),
-                   obs_mode="rgb", control_mode="pd_joint_pos", render_mode="rgb_array", reward_mode="none",
-                   sensor_configs=sensor_size(args.resolution), sim_backend="cpu", render_backend="cuda:0")
+    with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera):
+        env = gym.make(args.task + "-rf", config=os.path.abspath(f"robofactory/configs/table/{config}.yaml"),
+                       obs_mode="rgb", control_mode="pd_joint_pos", render_mode="rgb_array", reward_mode="none",
+                       sensor_configs=sensor_size(args.resolution), sim_backend="cpu", render_backend="cuda:0")
     reviewer = None
     try:
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
         if not args.smoke:
-            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=PROMPT)
+            instructions = PROMPT + WRIST_PROMPT if args.wrist_camera else PROMPT
+            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq,
                                 macro_block_size=2) as writer:
             metrics = run(env, args, writer, reviewer)
