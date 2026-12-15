@@ -55,3 +55,22 @@ SEED=1000 bash scripts/robofactory/eval_r1.sh "$PROJECT_WS/eval_runs/r1_$(date +
 python scripts/robofactory/build_plan.py "$PROJECT_WS/datasets/robofactory_r1_instructions_atomic_v2" | diff - r1_gpt6/robofactory/atomic_plan.json
 python -m scripts.robofactory.check_phase_replay
 ```
+
+### 可选的 ACG 风格阶段控制器
+
+默认 `R1_CONTROLLER=legacy` 保留旧规则。设置 `R1_CONTROLLER=acg` 或传入
+`--r1-controller acg` 后，纯 R1 入口使用夹爪开合事件和关节运动调度阶段，
+输出放在独立的 `r1_acg/live/<seed>` 下。逐步夹爪宽度在 execution.json 的
+measured_widths 中，以米计。模型、相机、评分与步数上限保持原设置。
+
+新规则参考 ACG-Bench 叠碗的开合检测。双指总开口低于 60 mm 标为闭合，
+超过 62 mm 标为打开。切换需检测到对应方向变化，且连续两步符合夹爪命令和开口条件。
+提前发生的变化会保留到被消费或反向变化。闭合事件不保证抓到物体，空夹也可能推进。
+移动阶段要求有关节位移，满训练中位时长的一半后检测连续两步减速至近乎静止，
+仍在运动时最早在中位时长的 1.5 倍后按位移切换。所有规则仅接收机械臂本体状态和夹爪命令。
+在 OpenPI 训练环境运行 `python -m scripts.robofactory.check_phase_replay --controller acg`
+可检查专家示范上的阶段时序，不能由此推断闭环评测成功率。
+
+双服务模式将两个推理 GPU 的完整 UUID 用英文逗号连接，作为 eval_r1.sh 的第二个参数。
+后续每个仿真 GPU 单独传入一个 UUID，按顺序轮流分给推理服务。推理卡支持 RTX A6000 和 RTX 3090，
+仿真卡使用 RTX 3090。R1_PREFIX 默认为 10，阶段切换或回合结束时提前停止当前动作段。

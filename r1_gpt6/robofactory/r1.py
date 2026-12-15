@@ -4,7 +4,7 @@ import io
 import numpy as np
 
 from ..controller import write_json
-from .phases import Controller
+from .phases import CONTROLLERS
 from .tasks import TASKS
 
 
@@ -34,7 +34,7 @@ def run_r1(env, args, writer):
     limit = REGISTERED_ENVS[args.task + "-rf"].max_episode_steps
     obs, _ = env.reset(seed=args.seed)
     state = proprio(obs, names)
-    controller = Controller(args.task, state)
+    controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
         session.trust_env = False
         steps = calls = 0
@@ -56,6 +56,7 @@ def run_r1(env, args, writer):
             before = steps
             record = dict(phase=controller.index+1, prompts=prompts, state=state.tolist(), start=steps)
             np.save(folder / "prediction.npy", chunk)
+            widths = []
             for target in chunk[:args.r1_prefix]:
                 # Each demonstration row is one pd_joint_pos control step.
                 action = target.copy()
@@ -65,6 +66,7 @@ def run_r1(env, args, writer):
                 view = "head_camera_global" if n > 1 else "head_camera"
                 writer.append_data(obs["sensor_data"][view]["rgb"][0].cpu().numpy())
                 state = proprio(obs, names)
+                widths.append(state[:, 7].tolist())
                 transition = controller.update(state, action[:, 7])
                 # Simulator labels only terminate and score the episode.
                 if bool(info["success"]):
@@ -77,7 +79,7 @@ def run_r1(env, args, writer):
                     end = "smoke"
                 if end or transition:
                     break
-            record.update(stop=steps, transition=transition, after=state.tolist(),
+            record.update(stop=steps, measured_widths=widths, transition=transition, after=state.tolist(),
                           issued_grippers=chunk[:steps-before, :, 7].clip(-1, 1).tolist())
             write_json(folder / "execution.json", record)
             if transition:

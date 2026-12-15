@@ -15,6 +15,7 @@ from ..reviewer import CodexReviewer, EFFORT, MODEL, png
 from ..upstream.transport import StdioAppServer
 from .generate import PROMPT, schema, validate
 from .tasks import TASKS
+from .phases import CONTROLLERS
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
 RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
@@ -183,7 +184,10 @@ def main():
     parser.add_argument("--wrist-camera", action="store_true")
     parser.add_argument("--r1-port", type=int, help="Pure R1 on localhost, no GPT")
     parser.add_argument("--r1-prefix", type=int, default=10)
+    parser.add_argument("--r1-controller", choices=CONTROLLERS, default="legacy")
     args = parser.parse_args()
+    if args.r1_port is None and args.r1_controller != "legacy":
+        parser.error("--r1-controller requires --r1-port")
     if args.r1_port is not None and (not 1 <= args.r1_port <= 65535 or not 1 <= args.r1_prefix <= 50
                                      or args.wrist_camera or args.resolution != RESOLUTIONS[0]):
         parser.error("R1 needs a valid port, prefix 1..50 and training cameras at 320x240")
@@ -198,7 +202,7 @@ def main():
                 resolution=args.resolution, wrist_camera=args.wrist_camera,
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
     if args.r1_port is not None:
-        meta.update(model="pi05_robofactory_r1_atomic_v2", effort=None)
+        meta.update(model="pi05_robofactory_r1_atomic_v2", effort=None, controller=args.r1_controller)
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera):

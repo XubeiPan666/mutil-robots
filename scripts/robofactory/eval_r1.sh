@@ -1,32 +1,58 @@
 #!/usr/bin/env bash
-# amax: one local inference process and independent simulator workers, all by UUID.
+# amax: one or more local inference processes and independent simulator workers, all by UUID.
 set -eo pipefail
 ws=${PROJECT_WS:-/data6/pxb/mutil-robots}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 output=${1:?absolute new output directory}
-policy_gpu=${2:?R1 GPU UUID}
+IFS=, read -ra policies <<< "${2:?comma-separated R1 GPU UUIDs}"
 shift 2
-[[ "$output" = /* && "$policy_gpu" == GPU-* && $# -gt 0 ]] || exit 2
-[[ $(nvidia-smi -i "$policy_gpu" --query-gpu=name --format=csv,noheader) == "NVIDIA GeForce RTX 3090" ]] || exit 2
+[[ "$output" = /* && ${#policies[@]} -gt 0 && $# -ge ${#policies[@]} ]] || exit 2
+declare -A used
+for gpu in "${policies[@]}" "$@"; do
+    [[ "$gpu" =~ ^GPU-[a-f0-9-]{36}$ && -z "${used[$gpu]:-}" ]] || exit 2
+    used[$gpu]=1
+done
+for gpu in "${policies[@]}"; do
+    case $(nvidia-smi -i "$gpu" --query-gpu=name --format=csv,noheader) in
+        "NVIDIA GeForce RTX 3090"|"NVIDIA RTX A6000") ;;
+        *) exit 2 ;;
+    esac
+done
 mkdir "$output"
 checkpoint=${R1_CHECKPOINT:-$ws/checkpoints/pi05_robofactory_r1_atomic_v2/R1-RoboFactory-11Tasks-A6000/29999}
 git -C "$repo" rev-parse HEAD > "$output/commit"
-(
-    source "$ws/load_env.sh"
-    cd "$repo"
-    export PYTHONPATH="$repo:$repo/src:$repo/packages/openpi-client/src"
-    export CUDA_VISIBLE_DEVICES="$policy_gpu" XLA_PYTHON_CLIENT_MEM_FRACTION=.80
-    exec python -u -m r1_gpt6.robofactory.serve_r1 "$checkpoint" "$output/port"
-) >"$output/server.log" 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
-for i in {1..300}; do
-    if [[ -s "$output/port" ]]; then break; fi
-    kill -0 "$pid" || exit 1
-    sleep 1
+pids=()
+ports=()
+cleanup() {
+    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+for i in "${!policies[@]}"; do
+    suffix=""
+    if ((i > 0)); then suffix="_$i"; fi
+    ports+=("$output/port$suffix")
+    (
+        source "$ws/load_env.sh"
+        cd "$repo"
+        export PYTHONPATH="$repo:$repo/src:$repo/packages/openpi-client/src"
+        export CUDA_VISIBLE_DEVICES="${policies[$i]}" XLA_PYTHON_CLIENT_MEM_FRACTION=.80
+        exec python -u -m r1_gpt6.robofactory.serve_r1 "$checkpoint" "${ports[$i]}"
+    ) >"$output/server$suffix.log" 2>&1 &
+    pids+=("$!")
 done
-test -s "$output/port"
+args=()
+for i in "${!ports[@]}"; do
+    for attempt in {1..300}; do
+        kill -0 "${pids[$i]}" || exit 1
+        if [[ -s "${ports[$i]}" ]]; then break; fi
+        sleep 1
+    done
+    test -s "${ports[$i]}"
+    port=$(cat "${ports[$i]}")
+    echo "POLICY ${policies[$i]} on $port"
+    args+=(--r1-port "$port")
+done
 source "$ws/load_eval_env.sh"
 cd "$ws/research/per-arm-replanning/robofactory-original/upstream"
 export PYTHONPATH="$repo:$PWD"
-python -u -m r1_gpt6.robofactory.batch "$output" --seed "${SEED:-1000}" --r1-port "$(cat "$output/port")" --gpus "$@"
+python -u -m r1_gpt6.robofactory.batch "$output" --seed "${SEED:-1000}" "${args[@]}" --r1-prefix "${R1_PREFIX:-10}" --r1-controller "${R1_CONTROLLER:-legacy}" --gpus "$@"

@@ -73,3 +73,65 @@ class Controller:
         self.elapsed = self.streak = 0
         self.origin = state.copy()
         return event
+
+
+class ACGController(Controller):
+    """ACG-style open/close events, synchronized across the active arms.
+
+    A closed hand is a phase cue, not a successful grasp. No simulator info
+    or object state is accepted. Motion-only phases use joint settling.
+    """
+
+    def __init__(self, task, initial):
+        super().__init__(task, initial)
+        self.closed = initial[:, 7] < .060
+        self.evidence = np.zeros(len(initial), dtype=int)
+        # An arm can finish closing while peers are still moving (camera
+        # tasks). Remember its last edge until reversed or consumed.
+        self.edge = np.zeros(len(initial), dtype=int)
+
+    def update(self, state, grip):
+        if self.index == len(GATES[self.task]):
+            return None
+        self.elapsed += 1
+        event, ids = GATES[self.task][self.index]
+        width = state[:, 7]
+        # Separate thresholds provide hysteresis. The shoe can keep the
+        # fingers about 54 mm apart. Width is the sum of both finger joints.
+        previous_closed = self.closed.copy()
+        self.closed[width < .060] = True
+        self.closed[width > .062] = False
+        self.edge[self.closed & ~previous_closed] = 1
+        self.edge[~self.closed & previous_closed] = -1
+        if event in ("grip", "close", "open"):
+            opening = event == "open"
+            at_target = ~self.closed if opening else self.closed
+            armed = self.edge == (-1 if opening else 1)
+            direction = grip > .4 if opening else grip < -.6
+            self.evidence = np.where(armed & at_target & direction, self.evidence + 1, 0)
+            # Keep an early arm's event while it stays closed and the others
+            # catch up. An arm that reopens must qualify again.
+            ready = np.all(self.evidence[ids] >= 2)
+            trigger = "opened" if opening else "closed"
+        else:
+            travel = np.linalg.norm(state[ids, :7] - self.origin[ids, :7], axis=1)
+            speed = np.linalg.norm(state[ids, :7] - self.previous[ids, :7], axis=1)
+            moved = np.all(travel > (.025 if event == "strike" else .10))
+            duration = self.phase["duration"]
+            self.streak = self.streak + 1 if moved and np.all(speed < .004) else 0
+            settled = self.streak >= 2 and self.elapsed >= .5 * duration
+            ready = settled or (moved and self.elapsed >= 1.5 * duration)
+            trigger = "settled" if settled else "motion_duration"
+        self.previous = state.copy()
+        if not ready:
+            return None
+        self.index += 1
+        self.elapsed = self.streak = 0
+        self.origin = state.copy()
+        if event in ("grip", "close", "open"):
+            self.edge[ids] = 0
+        self.evidence.fill(0)
+        return trigger
+
+
+CONTROLLERS = {"legacy": Controller, "acg": ACGController}

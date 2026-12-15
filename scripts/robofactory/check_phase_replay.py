@@ -1,4 +1,5 @@
 """Offline only. Replay proprioception, then compare switches against training labels."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -6,16 +7,16 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from r1_gpt6.robofactory.phases import Controller, PLAN
+from r1_gpt6.robofactory.phases import CONTROLLERS, PLAN
 
 
-def replay(ep, row):
+def replay(ep, row, mode="legacy"):
     names = row["arm_ids"]
     multi = len(names) > 1
     joints = np.stack([ep[f"obs/agent/{i}/qpos" if multi else "obs/agent/qpos"][:] for i in names], 1)
     commands = np.stack([ep[f"actions/{i}" if multi else "actions"][:, 7] for i in names], 1)
     states = np.concatenate([joints[:, :, :7], joints[:, :, 7:].sum(-1, keepdims=True)], -1)
-    controller = Controller(row["task"], states[0])
+    controller = CONTROLLERS[mode](row["task"], states[0])
     changes = []
     for t, grip in enumerate(commands, 1):
         if controller.update(states[t], grip):
@@ -24,6 +25,9 @@ def replay(ep, row):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--controller", choices=CONTROLLERS, default="legacy")
+    args = parser.parse_args()
     ws = Path(os.environ["PROJECT_WS"])
     failures = 0
     for task, phases in PLAN.items():
@@ -33,7 +37,7 @@ def main():
         errors = []
         with h5py.File(ws / "research/per-arm-replanning/robofactory-original/data" / rows[0]["source"]) as data:
             for row in rows:
-                observed = replay(data[row["episode"]], row)
+                observed = replay(data[row["episode"]], row, args.controller)
                 if [p["instructions"] for p in row["intervals"]] != [p["prompts"] for p in phases]:
                     raise ValueError(f"Changed prompts in {task}")
                 expected = [p["end"] for p in row["intervals"][:-1]]
