@@ -24,10 +24,13 @@ def apply_decision(req, decision, candidate, arms):
     mode, stage = decision["mode"], req["stage"]
     n = decision["steps"]
     behaviors = decision["arm_behavior"]
-    phase = decision["next_phase"]
+    phase = decision.get("next_phase")
     if decision["request_id"] != req["request_id"]:
         raise ValueError("Stale review")
-    if type(phase) is not int or phase not in req["phases"] or (stage != "schedule" and phase != req["current_phase"]):
+    if stage == "plan_correct":
+        if "next_phase" in decision:
+            raise ValueError("Review cannot schedule the next action")
+    elif type(phase) is not int or phase not in req["phases"] or (stage != "schedule" and phase != req["current_phase"]):
         raise ValueError("Invalid phase selection")
     if mode not in ("student", "edit", "eef") or set(behaviors) != set(ARMS):
         raise ValueError("Invalid paired action decision")
@@ -82,6 +85,13 @@ def apply_decision(req, decision, candidate, arms):
     return output, phase, corrections
 
 
+# Independent choices, with the same wording as the benchmark's atomic instructions.
+BOWL_COMMANDS = {
+    "left": ["Pick up the bowl.", "Place the bowl in the drawer.", "Recover.", "Wait for the other robot."],
+    "right": ["Grab the drawer handle.", "Hold the drawer open.", "Pull the drawer open.", "Wait for the other robot."],
+}
+
+
 class Coordinator:
     def __init__(self, stage, reviewer, directory, prefix, condition, seed, arm_factory=RobotArm, *, release_policy=None):
         self.stage = stage
@@ -99,6 +109,41 @@ class Coordinator:
         self.next_phase = None
         self.corrections = {}
 
+    def plan_instructions(self, planner, example, sim_step, max_sim_steps):
+        """Ask GPT before each R1 call, without phase IDs, simulator truth or a candidate."""
+        if self.task != "place_object_bowl_cabinet" or self.stage != "plan_correct":
+            raise ValueError("Unsupported instruction planning task")
+        folder = self.directory / f"decision_{self.index:04d}"
+        folder.mkdir()
+        robot = {}
+        for i, name in enumerate(ARMS):
+            arm = self.arm_factory(planner.planner[i], planner.env_agent[i])
+            robot[name] = dict(id=f"panda-{i}", joints_and_fingers=arm.q.tolist(),
+                               tcp=pose(arm.measured), last_gripper_command=float(example[f"gripper_position_agent{i}"]))
+        request = dict(
+            operation="PLAN", request_id=uuid.uuid4().hex, step_id=self.index,
+            goal="Put the bowl inside the cabinet drawer. Left handles the bowl and right operates the drawer.",
+            guidance=("Choose one instruction per arm for R1 now. Check actual object motion and grasp from "
+                      "images, not commands alone. Repeat or retry earlier actions when needed. A released "
+                      "bowl may have fallen outside. Recover means withdraw the arm. Explain briefly."),
+            choices=BOWL_COMMANDS, robots=robot, sim_step=sim_step, max_sim_steps=max_sim_steps,
+            previous=self.previous,
+        )
+        fields = {name: {"type": "string", "enum": commands} for name, commands in BOWL_COMMANDS.items()}
+        fields.update(request_id={"type": "string", "enum": [request["request_id"]]}, reason={"type": "string"})
+        schema = dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+        images = {"previous_" + k: v for k, v in self.previous_images.items()}
+        for key in CAMERAS:
+            images["current_" + key] = png(example[key])
+            (folder / (key + ".png")).write_bytes(images["current_" + key])
+        write_json(folder / "plan_request.json", request)
+        plan = self.reviewer.review_content(json.dumps(request, allow_nan=False), images, schema)
+        write_json(folder / "plan.json", plan)
+        if (plan.get("request_id") != request["request_id"] or not isinstance(plan.get("reason"), str)
+                or any(plan.get(name) not in BOWL_COMMANDS[name] for name in ARMS)):
+            raise ValueError("Invalid or stale GPT instruction plan")
+        return f"{plan['left']} | {plan['right']}"
+
     def needs_r1(self):
         return True
 
@@ -112,7 +157,8 @@ class Coordinator:
         if self.stage == "prefix":
             return candidate[: min(self.prefix, remaining)]
         folder = self.directory / f"decision_{self.index:04d}"
-        folder.mkdir()
+        if self.stage != "plan_correct":
+            folder.mkdir()
         arms = [self.arm_factory(planner.planner[i], planner.env_agent[i]) for i in range(2)]
         h = min(15, remaining, len(candidate))
         left, right = example["task"].split("|", 1)
@@ -152,8 +198,9 @@ class Coordinator:
             request["current_eef"][name] = pose(arms[i].measured)
             request["student_eef_trajectory"][name] = arms[i].preview(candidate[:, i * 8 : i * 8 + 8])
         images = {key: png(example[key]) for key in CAMERAS}
-        for key, data in images.items():
-            (folder / (key + ".png")).write_bytes(data)
+        if self.stage != "plan_correct":
+            for key, data in images.items():
+                (folder / (key + ".png")).write_bytes(data)
         write_json(folder / "request.json", request)
         np.save(folder / "r1.npy", candidate)
         payload = {"previous_" + k: v for k, v in self.previous_images.items()}

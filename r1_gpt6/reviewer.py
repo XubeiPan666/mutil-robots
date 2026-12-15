@@ -33,8 +33,8 @@ For student use follow/follow. For edit/eef label each arm follow, hold or
 correct. Hold freezes its measured joints and keeps its gripper command.
 For corrected arms use world-frame offsets (edit) or a nearby absolute TCP
 target (eef); max 0.05 m, 0.35 rad. Return valid JSON only. Use zero offsets,
-keep and a unit quaternion for unused fields. Select next_phase for the next
-proposal only; outside schedule mode it must equal current_phase. In observe
+keep and a unit quaternion for unused fields. If the schema includes next_phase,
+select it for the next proposal only. Outside schedule mode copy current_phase. In observe
 mode report the decision you would make, without controlling execution.
 """
 )
@@ -51,8 +51,9 @@ def decision_schema(request):
         "required": ["left", "right"],
         "properties": {"left": behavior, "right": behavior},
     }
-    phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
-    fields["next_phase"] = {"type": "integer", "enum": phases}
+    if request["stage"] != "plan_correct":
+        phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
+        fields["next_phase"] = {"type": "integer", "enum": phases}
     fields["steps"]["maximum"] = request["prefix_cap"]
     if request.get("release_policy") == "matched50":
         cap = request["prefix_cap"]
@@ -65,6 +66,9 @@ def decision_schema(request):
 def review_prompt(request):
     cap = request["prefix_cap"]
     visible = {key: value for key, value in request.items() if key not in ("condition", "seed")}
+    if request["stage"] == "plan_correct":
+        visible.pop("current_phase")
+        visible["operation"] = "REVIEW"
     if request["stage"] != "schedule":
         visible.pop("phases", None)
     if request.get("release_policy") == "matched50":

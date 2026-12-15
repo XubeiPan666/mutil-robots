@@ -273,6 +273,63 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
     np.testing.assert_array_equal(selected[suffix:], proposal[suffix:budget])
 
 
+def test_plan_before_each_r1_call_and_review_without_phase_rules(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"))
+    from r1_gpt6 import execution
+
+    events = []
+    commands = ["Place the bowl in the drawer.", "Pick up the bowl."]
+
+    class GPT:
+        def review_content(self, prompt, images, schema):
+            req = json.loads(prompt)
+            i = req["step_id"]
+            events.append("plan")
+            assert len(images) == (3 if i == 0 else 6)
+            assert not {"seed", "condition", "phases", "current_phase", "student_eef_trajectory"} & req.keys()
+            if i:
+                assert req["previous"]["execution"]["waypoints_started"] == 50
+            return dict(request_id=req["request_id"], left=commands[i], right="Hold the drawer open.", reason="Retry")
+
+        def review(self, req, images):
+            events.append("review")
+            assert "next_phase" not in decision_schema(req)["properties"]
+            assert req["instructions"]["left"] == commands[req["step_id"]]
+            result = answer(req)
+            del result["next_phase"]
+            result.update(steps=50, correct_steps=2)
+            return result
+
+    def infer(example):
+        assert example["task"] == commands[events.count("infer")] + " | Hold the drawer open."
+        events.append("infer")
+        return {"actions": candidate()}
+
+    def forbidden(*args):
+        pytest.fail("Rule scheduler was invoked")
+
+    class Q(np.ndarray):
+        def numpy(self):
+            return np.asarray(self)
+
+    obs = {"agent": {arm: {"qpos": np.zeros((1, 9)).view(Q)} for arm in execution.ARMS}}
+    env = SimpleNamespace(unwrapped=SimpleNamespace(control_freq=20), get_obs=lambda: obs,
+                          step=lambda controls: (obs, 0, False, False, {}), close=lambda: None)
+    planner = SimpleNamespace(planner=[None, None], env_agent=[None, None])
+    monkeypatch.setattr(execution, "sample_progress", lambda *args: None)
+    monkeypatch.setattr(execution, "finalize_episode_metrics", lambda *args, **kwargs: {})
+    monkeypatch.setattr(execution, "waypoint_commands", lambda planner, start, target: target[None, :])
+    controller = Coordinator("plan_correct", GPT(), tmp_path, 5, "indomain", 1000, FakeArm, release_policy="matched50")
+    controller.task = "place_object_bowl_cabinet"
+    args = SimpleNamespace(seed=1000, status="", phase_config=None)
+    metrics = execution.run_episode(args, env, planner, "test", None, controller, None, {}, scene(),
+                                    forbidden, infer, lambda *args: scene(), forbidden, 4000, 52)
+    assert events == ["plan", "infer", "review"] * 2
+    assert metrics["gpt_calls"] == 4 and metrics["r1_predictions"] == 2
+
+
 def test_world_frame_bounded_step_tracks_from_measured_joints():
     base = SimpleNamespace(p=np.array([1.0, 0.5, 0]), q=np.array([0.0, 0, 0, 1]))
 

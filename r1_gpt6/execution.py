@@ -29,6 +29,8 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
     end_reason = None
     try:
         while end_reason is None:
+            if hybrid.stage == "plan_correct":
+                example["task"] = hybrid.plan_instructions(planner, example, steps, max_sim_steps)
             candidate = None
             if hybrid.needs_r1():
                 candidate = np.asarray(infer(example)["actions"])
@@ -81,6 +83,9 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
             )
             if end_reason:
                 break
+            if hybrid.stage == "plan_correct":
+                example = build_input(observation, *controls, "")
+                continue
             if hybrid.stage == "schedule":
                 phase = hybrid.next_phase
             elif waypoints // 50 > start_waypoints // 50:
@@ -97,6 +102,9 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
                        policy_waypoints=waypoints, max_waypoints=waypoint_budget, r1_predictions=predictions)
         if hybrid.stage == "generate":
             metrics["gpt_calls"] = hybrid.index
+        if hybrid.stage == "plan_correct":
+            metrics.update(instruction_source="gpt", gpt_plans=predictions, gpt_reviews=hybrid.index,
+                           gpt_calls=predictions + hybrid.index)
         return metrics
     finally:
         env.close()

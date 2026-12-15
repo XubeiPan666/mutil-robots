@@ -523,6 +523,16 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     init_qpos_1 = raw_obs['agent']['panda-1']['qpos'].squeeze(0)[:-2].numpy()
     init_qpos_1 = np.append(init_qpos_1, planner.gripper_state[1])
 
+    if hybrid is not None and hybrid.stage == "plan_correct":
+        # The benchmark tracker above is for scoring only. Even the first prompt comes from GPT.
+        from r1_gpt6.execution import run_episode
+
+        return run_episode(
+            args, env, planner, env_id, progress_tracker, hybrid, None, {},
+            get_unified_model_input(raw_obs, init_qpos_0, init_qpos_1, ""), None,
+            get_unified_model_answer, get_unified_model_input, None, waypoint_budget, max_sim_steps,
+        )
+
     # Load phase configuration
     phase_detector = None
     if args.phase_config is not None:
