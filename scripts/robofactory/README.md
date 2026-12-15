@@ -34,3 +34,24 @@ export JAX_PLATFORMS=cpu
 python scripts/robofactory/prepare_norm.py
 python scripts/robofactory/check_r1.py
 ```
+
+## amax 纯 R1 评测
+
+在研究分支仓库根目录运行。首张 3090 加载权重，其余 3090 分别执行仿真。使用空闲卡的 UUID，输出路径需为尚未创建的绝对路径。
+
+```bash
+export PROJECT_WS=/data6/pxb/mutil-robots
+mapfile -t cards < <(nvidia-smi --query-gpu=uuid,name,memory.used --format=csv,noheader,nounits | awk -F', ' '$2 ~ /RTX 3090/ && $3+0 < 100 {print $1}')
+SEED=1000 bash scripts/robofactory/eval_r1.sh "$PROJECT_WS/eval_runs/r1_$(date +%Y%m%d_%H%M%S)" "${cards[@]}"
+```
+
+默认加载 R1-RoboFactory-11Tasks-A6000/29999，可通过 R1_CHECKPOINT 指定同配置权重。保留原版的时间上限和评分。模型使用训练相机 320×240，每臂独立预测 50 个绝对关节目标，每次执行至多 10 点，每点一步。输出在 r1/live/种子/任务/attempt-*/episode 下。execution.json 记录阶段、指令、实际下发的夹爪命令和切换原因。
+
+阶段表来自训练集的公共指令和各段时长中位数。控制器只接收本体状态和已下发的夹爪命令。移动阶段检查关节位移和时长，锤击前另检测停顿。开合阶段需要连续两帧满足命令和开口条件。多臂共同动作要求对应各臂同时达到阈值。夹爪开口只能近似判断抓持，规则没有自动重抓，可能误判或停在同一阶段。环境成功标志只用于终止和计分。
+
+在训练环境中可离线复核，运行评测无需加载专家示范。
+
+```bash
+python scripts/robofactory/build_plan.py "$PROJECT_WS/datasets/robofactory_r1_instructions_atomic_v2" | diff - r1_gpt6/robofactory/atomic_plan.json
+python -m scripts.robofactory.check_phase_replay
+```

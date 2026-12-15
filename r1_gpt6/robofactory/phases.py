@@ -13,7 +13,7 @@ PLAN = json.loads(Path(__file__).with_name("atomic_plan.json").read_text(encodin
 GATES = {
     "PickMeat": [("grip", [0])],
     "StackCube": [("grip", [0])],
-    "StrikeCube": [("grip", [0]), ("move", [0]), ("move", [0]), ("strike", [0])],
+    "StrikeCube": [("grip", [0]), ("move", [0]), ("aim", [0]), ("strike", [0])],
     "LiftBarrier": [("move", [0, 1]), ("close", [0, 1]), ("move", [0, 1])],
     "PlaceFood": [("close", [0, 1]), ("move", [0, 1]), ("open", [0])],
     "CameraAlignment": [("move", [0, 1]), ("grip", [2])],
@@ -32,6 +32,7 @@ class Controller:
         self.task = task
         self.index = self.elapsed = self.streak = 0
         self.origin = initial.copy()
+        self.previous = initial.copy()
         if initial.shape != (TASKS[task][0], 8) or len(GATES[task]) + 1 != len(PLAN[task]):
             raise ValueError("Bad initial arm layout or phase table")
 
@@ -48,9 +49,15 @@ class Controller:
         width = state[ids, 7]
         command = grip[ids]
         duration = self.phase["duration"]
-        if event in ("move", "strike"):
+        if event in ("move", "strike", "aim"):
             travel = np.linalg.norm(state[ids, :7] - self.origin[ids, :7], axis=1)
             ready = self.elapsed >= duration and np.all(travel > (.025 if event == "strike" else .10))
+            if event == "aim":
+                # Approach length varies with the hammer start. Detect the pause
+                # before the short downswing instead of waiting a fixed duration.
+                speed = np.linalg.norm(state[ids, :7] - self.previous[ids, :7], axis=1)
+                ready = (self.elapsed >= duration * .5 and np.all(travel > .10)
+                         and (np.all(speed < .004) or self.elapsed >= duration * 1.5))
         elif event == "open":
             ready = np.all((command > .6) & (width > .064))
         else:
@@ -58,8 +65,9 @@ class Controller:
             # cannot prove a grasp. Empty closures on cubes must not advance.
             lower = .008 if event == "grip" else -.005
             ready = np.all((command < -.6) & (width > lower) & (width < .065))
+        self.previous = state.copy()
         self.streak = self.streak + 1 if ready else 0
-        if self.streak < (1 if event in ("move", "strike") else 2):
+        if self.streak < (1 if event in ("move", "strike", "aim") else 2):
             return None
         self.index += 1
         self.elapsed = self.streak = 0
