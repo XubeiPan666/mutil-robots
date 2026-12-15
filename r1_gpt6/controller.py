@@ -20,7 +20,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf8")
 
 
-def apply_decision(req, decision, candidate, arms):
+def apply_decision(req, decision, candidate, arms, *, arm_names=ARMS):
     """Validate the full review and prepare Cartesian goals for online execution."""
     mode, stage = decision["mode"], req["stage"]
     n = decision["steps"]
@@ -33,7 +33,9 @@ def apply_decision(req, decision, candidate, arms):
             raise ValueError("Review cannot schedule the next action")
     elif type(phase) is not int or phase not in req["phases"] or (stage != "schedule" and phase != req["current_phase"]):
         raise ValueError("Invalid phase selection")
-    if mode not in ("student", "edit", "eef") or set(behaviors) != set(ARMS):
+    if len(arms) != len(arm_names) or candidate.shape[1] != 8 * len(arm_names):
+        raise ValueError("Candidate and robot layouts must agree")
+    if mode not in ("student", "edit", "eef") or set(behaviors) != set(arm_names):
         raise ValueError("Invalid paired action decision")
     matched = req.get("release_policy") == "matched50"
     limit = 50 if matched else (15 if mode == "student" else 5)
@@ -52,7 +54,7 @@ def apply_decision(req, decision, candidate, arms):
     validate_assessment(decision, req)
     output = candidate[:n].copy()
     corrections = {}
-    for i, name in enumerate(ARMS):
+    for i, name in enumerate(arm_names):
         behavior = behaviors[name]
         local = {
             **decision,

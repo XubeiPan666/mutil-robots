@@ -8,6 +8,7 @@ import queue
 import subprocess
 import sys
 import tempfile
+import time
 
 from .tasks import TASKS
 from .phases import CONTROLLERS
@@ -20,12 +21,21 @@ def main():
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--wrist-camera", action="store_true")
     p.add_argument("--seed", type=int, default=1000)
+    p.add_argument("--episodes", type=int, default=1, help="Consecutive seeds per task")
+    p.add_argument("--retries", type=int, default=0, help="Retry unscored errors only")
     p.add_argument("--resolutions", nargs="+", choices=RESOLUTIONS)
     p.add_argument("--gpus", nargs="+", required=True)
     p.add_argument("--r1-port", type=int, action="append", help="Repeat to distribute workers across local services")
-    p.add_argument("--r1-prefix", type=int, default=10)
-    p.add_argument("--r1-controller", choices=CONTROLLERS, default="legacy")
+    p.add_argument("--r1-prefix", type=int)
+    p.add_argument("--r1-controller", choices=[*CONTROLLERS, "plan_correct"], default="legacy")
     args = p.parse_args()
+    hybrid = args.r1_controller == "plan_correct"
+    if args.episodes < 1 or args.retries < 0:
+        p.error("Invalid episodes or retries")
+    if args.r1_prefix is None:
+        args.r1_prefix = 50 if hybrid else 10
+    if hybrid and (args.smoke or args.r1_prefix != 50):
+        p.error("plan_correct requires matched50 and live GPT")
     if args.r1_port is None and args.r1_controller != "legacy":
         p.error("--r1-controller requires --r1-port")
     if args.r1_port is not None:
@@ -33,7 +43,7 @@ def main():
             p.error("Use the training cameras and a valid local R1 port")
         if not 1 <= args.r1_prefix <= 50 or len(args.r1_port) > len(args.gpus):
             p.error("Use prefix 1..50 and at least one simulator per service")
-        args.root = args.root / ("r1" if args.r1_controller == "legacy" else "r1_acg")
+        args.root = args.root / {"legacy": "r1", "acg": "r1_acg", "plan_correct": "plan_correct"}[args.r1_controller]
     if len(set(args.gpus)) != len(args.gpus):
         p.error("Duplicate devices")
     sizes = args.resolutions or [RESOLUTIONS[0]]
@@ -41,49 +51,64 @@ def main():
         p.error("Duplicate resolutions")
     parent = args.root.resolve() / ("wrist" if args.wrist_camera else "")
     roots = {size: parent / (size if args.resolutions or args.wrist_camera else "") /
-             ("smoke" if args.smoke else "live") / str(args.seed) for size in sizes}
+             ("smoke" if args.smoke else "live") for size in sizes}
     for root in roots.values():
         root.mkdir(parents=True, exist_ok=True)
     tasks = queue.Queue()
-    for name in TASKS:
-        for size, root in roots.items():
-            if not list((root / name).glob("attempt-*/episode/metrics.json")):
-                tasks.put((name, size))
+    seeds = range(args.seed, args.seed + args.episodes)
+    for seed in seeds:
+        for name in TASKS:
+            for size, root in roots.items():
+                if not list((root / str(seed) / name).glob("attempt-*/episode/metrics.json")):
+                    tasks.put((name, size, seed))
+    stop = parent / "stop"
 
     def worker(uuid):
         if args.r1_port:
             port = args.r1_port[args.gpus.index(uuid) % len(args.r1_port)]
             print(f"ROUTE {uuid} -> {port}", flush=True)
-        while True:
+        while not stop.exists():
             try:
-                task, size = tasks.get_nowait()
+                task, size, seed = tasks.get_nowait()
             except queue.Empty:
                 return
-            directory = roots[size] / task
-            directory.mkdir(exist_ok=True)
-            attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
-            cmd = [sys.executable, "-u", "-m", "r1_gpt6.robofactory.rollout", task,
-                   str(attempt / "episode"), "--seed", str(args.seed), "--resolution", size]
-            if args.r1_port is not None:
-                cmd.extend(["--r1-port", str(port), "--r1-prefix", str(args.r1_prefix),
-                            "--r1-controller", args.r1_controller])
-            if args.smoke:
-                cmd.append("--smoke")
-            if args.wrist_camera:
-                cmd.append("--wrist-camera")
-            print(f"START {task} {size} {uuid}", flush=True)
-            with (attempt / "run.log").open("w") as log:
-                result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=uuid))
-            status = "ERROR" if result.returncode else "DONE"
-            print(f"{status} {task} {size} {result.returncode}", flush=True)
+            directory = roots[size] / str(seed) / task
+            directory.mkdir(parents=True, exist_ok=True)
+            for retry in range(args.retries + 1):
+                if stop.exists():
+                    return
+                if retry:
+                    time.sleep(5 * retry)
+                attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
+                cmd = [sys.executable, "-u", "-m", "r1_gpt6.robofactory.rollout", task,
+                       str(attempt / "episode"), "--seed", str(seed), "--resolution", size]
+                if args.r1_port is not None:
+                    cmd.extend(["--r1-port", str(port), "--r1-prefix", str(args.r1_prefix),
+                                "--r1-controller", args.r1_controller])
+                if args.smoke:
+                    cmd.append("--smoke")
+                if args.wrist_camera:
+                    cmd.append("--wrist-camera")
+                print(f"START {task} {seed} {size} {uuid}", flush=True)
+                with (attempt / "run.log").open("w") as log:
+                    result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                            env=dict(os.environ, CUDA_VISIBLE_DEVICES=uuid))
+                status = "ERROR" if result.returncode or not (attempt / "episode/metrics.json").exists() else "DONE"
+                print(f"{status} {task} {seed} {size} {result.returncode}", flush=True)
+                if status == "DONE":
+                    break
+                tail = (attempt / "run.log").read_bytes()[-4096:].lower()
+                if hybrid and any(x in tail for x in (b"usage limit", b"usage_limit", b"401 unauthorized",
+                                                       b"rate_limit_exceeded", b"token_expired")):
+                    stop.write_text(f"Check Codex limits or login for {task} {seed}")
+                    return
 
     with ThreadPoolExecutor(len(args.gpus)) as pool:
         list(pool.map(worker, args.gpus))
     metrics = [json.loads(f.read_text()) for root in roots.values()
-               for f in root.glob("*/attempt-*/episode/metrics.json")]
+               for seed in seeds for f in (root / str(seed)).glob("*/attempt-*/episode/metrics.json")]
     print("complete", len(metrics), "success", sum(m["success"] for m in metrics))
-    if len(metrics) != len(TASKS) * len(sizes):
+    if len(metrics) != len(TASKS) * len(sizes) * len(seeds):
         raise SystemExit(1)
 
 

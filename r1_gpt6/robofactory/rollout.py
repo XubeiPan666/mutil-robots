@@ -182,10 +182,15 @@ def main():
     parser.add_argument("--resolution", choices=RESOLUTIONS, default=RESOLUTIONS[0])
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--wrist-camera", action="store_true")
-    parser.add_argument("--r1-port", type=int, help="Pure R1 on localhost, no GPT")
-    parser.add_argument("--r1-prefix", type=int, default=10)
-    parser.add_argument("--r1-controller", choices=CONTROLLERS, default="legacy")
+    parser.add_argument("--r1-port", type=int, help="R1 inference service on localhost")
+    parser.add_argument("--r1-prefix", type=int)
+    parser.add_argument("--r1-controller", choices=[*CONTROLLERS, "plan_correct"], default="legacy")
     args = parser.parse_args()
+    hybrid = args.r1_controller == "plan_correct"
+    if args.r1_prefix is None:
+        args.r1_prefix = 50 if hybrid else 10
+    if hybrid and (args.r1_prefix != 50 or args.smoke):
+        parser.error("plan_correct uses live GPT and matched50")
     if args.r1_port is None and args.r1_controller != "legacy":
         parser.error("--r1-controller requires --r1-port")
     if args.r1_port is not None and (not 1 <= args.r1_port <= 65535 or not 1 <= args.r1_prefix <= 50
@@ -202,7 +207,11 @@ def main():
                 resolution=args.resolution, wrist_camera=args.wrist_camera,
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
     if args.r1_port is not None:
-        meta.update(model="pi05_robofactory_r1_atomic_v2", effort=None, controller=args.r1_controller)
+        if hybrid:
+            meta.update(policy="pi05_robofactory_r1_atomic_v2", controller=args.r1_controller,
+                        release_policy="matched50", reviewer_backend="codex")
+        else:
+            meta.update(model="pi05_robofactory_r1_atomic_v2", effort=None, controller=args.r1_controller)
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera):
@@ -213,17 +222,22 @@ def main():
     try:
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
-        if args.r1_port is None and not args.smoke:
+        if hybrid:
+            from .hybrid import INSTRUCTIONS
+            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=INSTRUCTIONS)
+        elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if args.wrist_camera else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq,
                                 macro_block_size=2) as writer:
             if args.r1_port is not None:
                 from .r1 import run_r1
-                metrics = run_r1(env, args, writer)
+                metrics = run_r1(env, args, writer, reviewer)
             else:
                 metrics = run(env, args, writer, reviewer)
-        write_json(args.output / "metrics.json", dict(**meta, **metrics, seconds=time.monotonic()-started))
+        pending = args.output / "metrics.json.tmp"
+        write_json(pending, dict(**meta, **metrics, seconds=time.monotonic()-started))
+        pending.replace(args.output / "metrics.json")
     finally:
         if reviewer:
             reviewer.close()

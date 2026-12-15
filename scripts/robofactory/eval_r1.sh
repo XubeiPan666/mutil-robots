@@ -55,4 +55,13 @@ done
 source "$ws/load_eval_env.sh"
 cd "$ws/research/per-arm-replanning/robofactory-original/upstream"
 export PYTHONPATH="$repo:$PWD"
-python -u -m r1_gpt6.robofactory.batch "$output" --seed "${SEED:-1000}" "${args[@]}" --r1-prefix "${R1_PREFIX:-10}" --r1-controller "${R1_CONTROLLER:-legacy}" --gpus "$@"
+results=${RF_RESULTS:-$output}
+mkdir -p "$results"
+if [[ -n "${R1_PREFIX:-}" ]]; then args+=(--r1-prefix "$R1_PREFIX"); fi
+if [[ "${R1_CONTROLLER:-legacy}" = plan_correct ]]; then
+    unset OPENAI_API_KEY xb_OPENAI_API_KEY
+    export PATH="$ws/tools/bin:$PATH" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+fi
+flock -n "$results/batch.lock" python -u -m r1_gpt6.robofactory.batch "$results" --seed "${SEED:-1000}" \
+    --episodes "${EPISODES:-1}" --retries "${RF_RETRIES:-0}" "${args[@]}" \
+    --r1-controller "${R1_CONTROLLER:-legacy}" --gpus "$@"

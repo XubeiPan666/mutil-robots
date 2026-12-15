@@ -1,4 +1,4 @@
-"""Closed-loop pure R1 rollout for the original RoboFactory simulator."""
+"""Closed-loop R1 rollout for the original RoboFactory simulator."""
 import io
 
 import numpy as np
@@ -25,7 +25,7 @@ def frames(obs, n):
     return np.stack([obs["sensor_data"][name]["rgb"][0].cpu().numpy() for name in views])
 
 
-def run_r1(env, args, writer):
+def run_r1(env, args, writer, reviewer=None):
     import requests
     from mani_skill.utils.registration import REGISTERED_ENVS
 
@@ -34,7 +34,17 @@ def run_r1(env, args, writer):
     limit = REGISTERED_ENVS[args.task + "-rf"].max_episode_steps
     obs, _ = env.reset(seed=args.seed)
     state = proprio(obs, names)
-    controller = CONTROLLERS[args.r1_controller](args.task, state)
+    hybrid = None
+    if args.r1_controller == "plan_correct":
+        from robofactory.planner.motionplanner import PandaArmMotionPlanningSolver
+        from .hybrid import Hybrid
+
+        agents = env.unwrapped.agent.agents if n > 1 else [env.unwrapped.agent]
+        solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
+                                              base_pose=[a.robot.pose for a in agents])
+        hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit)
+    else:
+        controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
         session.trust_env = False
         steps = calls = 0
@@ -42,7 +52,7 @@ def run_r1(env, args, writer):
         while not end:
             folder = args.output / f"decision_{calls:04d}"
             folder.mkdir()
-            prompts = controller.phase["prompts"]
+            prompts = hybrid.plan(folder, obs, steps, calls) if hybrid else controller.phase["prompts"]
             payload = io.BytesIO()
             np.savez(payload, states=state, cameras=frames(obs, n), prompts=prompts,
                      seed=args.seed, decision=calls)
@@ -53,21 +63,26 @@ def run_r1(env, args, writer):
             if chunk.shape != (50, n, 8) or not np.isfinite(chunk).all():
                 raise ValueError("Invalid action response")
             calls += 1
-            before = steps
-            record = dict(phase=controller.index+1, prompts=prompts, state=state.tolist(), start=steps)
+            record = dict(phase=None if hybrid else controller.index+1, prompts=prompts,
+                          state=state.tolist(), start=steps)
             np.save(folder / "prediction.npy", chunk)
             widths = []
-            for target in chunk[:args.r1_prefix]:
+            selected = hybrid.review(chunk) if hybrid else chunk[:args.r1_prefix]
+            issued = []
+            for index, target in enumerate(selected):
                 # Each demonstration row is one pd_joint_pos control step.
                 action = target.copy()
+                if hybrid:
+                    hybrid.resolve(action, index, state)
                 action[:, 7] = action[:, 7].clip(-1, 1)
+                issued.append(action.copy())
                 obs, _, terminated, truncated, info = env.step(dict(zip(names, action)) if n > 1 else action[0])
                 steps += 1
                 view = "head_camera_global" if n > 1 else "head_camera"
                 writer.append_data(obs["sensor_data"][view]["rgb"][0].cpu().numpy())
                 state = proprio(obs, names)
                 widths.append(state[:, 7].tolist())
-                transition = controller.update(state, action[:, 7])
+                transition = None if hybrid else controller.update(state, action[:, 7])
                 # Simulator labels only terminate and score the episode.
                 if bool(info["success"]):
                     end = "success"
@@ -80,10 +95,16 @@ def run_r1(env, args, writer):
                 if end or transition:
                     break
             record.update(stop=steps, measured_widths=widths, transition=transition, after=state.tolist(),
-                          issued_grippers=chunk[:steps-before, :, 7].clip(-1, 1).tolist())
+                          issued_grippers=np.stack(issued)[:, :, 7].tolist())
+            if hybrid:
+                hybrid.record(issued, record)
             write_json(folder / "execution.json", record)
             if transition:
                 print(f"step {steps}: {transition} -> phase {controller.index+1}", flush=True)
+    if hybrid:
+        return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
+                    decisions=calls, r1_predictions=calls*n, checkpoint=result["checkpoint"], prefix=50,
+                    **hybrid.metrics(calls))
     return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
                 calls=0, retries=0, wait_s=0., tokens=None, decisions=calls, r1_predictions=calls*n,
                 last_phase=controller.index+1, checkpoint=result["checkpoint"], prefix=args.r1_prefix)

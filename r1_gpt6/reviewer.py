@@ -40,7 +40,7 @@ mode report the decision you would make, without controlling execution.
 )
 
 
-def decision_schema(request):
+def decision_schema(request, *, arm_names=("left", "right")):
     schema = response_schema(request["request_id"])
     fields = schema["properties"]
     fields["mode"]["enum"] = ["student", "edit", "eef"]
@@ -48,9 +48,13 @@ def decision_schema(request):
     fields["arm_behavior"] = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["left", "right"],
-        "properties": {"left": behavior, "right": behavior},
+        "required": list(arm_names),
+        "properties": dict.fromkeys(arm_names, behavior),
     }
+    for key in ("target", "edit"):
+        arm = fields[key]["properties"]["left"]
+        fields[key]["properties"] = dict.fromkeys(arm_names, arm)
+        fields[key]["required"] = list(arm_names)
     if request["stage"] != "plan_correct":
         phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
         fields["next_phase"] = {"type": "integer", "enum": phases}
@@ -67,7 +71,7 @@ def review_prompt(request):
     cap = request["prefix_cap"]
     visible = {key: value for key, value in request.items() if key not in ("condition", "seed")}
     if request["stage"] == "plan_correct":
-        visible.pop("current_phase")
+        visible.pop("current_phase", None)
         visible["operation"] = "REVIEW"
     if request["stage"] != "schedule":
         visible.pop("phases", None)

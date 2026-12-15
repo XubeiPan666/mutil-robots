@@ -17,11 +17,31 @@ def scored(root):
     return results
 
 
+def report_hybrid(root, seed, episodes):
+    groups = [scored(root / str(i)) for i in range(seed, seed + episodes)]
+    total = wins = calls = 0
+    for task in TASKS:
+        rows = [group[task] for group in groups if task in group]
+        success = sum(m["success"] for m in rows)
+        rate = f"{success/len(rows):.1%}" if rows else "--"
+        print(f"{task:24s} {len(rows):2d}/{episodes}  success={success:2d}  rate={rate:>6s}")
+        total += len(rows)
+        wins += success
+        calls += sum(m["calls"] for m in rows)
+    print(f"Total {total}/{len(TASKS)*episodes}, success={wins}, GPT calls in completed episodes={calls}")
+    if total:
+        print(f"Success rate on completed episodes: {wins/total:.2%}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--episodes", type=int)
+    parser.add_argument("--seed", type=int, default=1000)
     args = parser.parse_args()
+    if args.episodes:
+        return report_hybrid(args.root / "plan_correct/live", args.seed, args.episodes)
     results = scored(args.root)
     for task in TASKS:
         if task not in results:
