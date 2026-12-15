@@ -21,7 +21,12 @@ def main():
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--resolutions", nargs="+", choices=RESOLUTIONS)
     p.add_argument("--gpus", nargs="+", required=True)
+    p.add_argument("--r1-port", type=int)
     args = p.parse_args()
+    if args.r1_port is not None:
+        if args.wrist_camera or args.resolutions or not 1 <= args.r1_port <= 65535:
+            p.error("Use the training cameras and a valid local R1 port")
+        args.root = args.root / "r1"
     if len(set(args.gpus)) != len(args.gpus):
         p.error("Duplicate devices")
     sizes = args.resolutions or [RESOLUTIONS[0]]
@@ -49,6 +54,8 @@ def main():
             attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
             cmd = [sys.executable, "-u", "-m", "r1_gpt6.robofactory.rollout", task,
                    str(attempt / "episode"), "--seed", str(args.seed), "--resolution", size]
+            if args.r1_port is not None:
+                cmd.extend(["--r1-port", str(args.r1_port)])
             if args.smoke:
                 cmd.append("--smoke")
             if args.wrist_camera:

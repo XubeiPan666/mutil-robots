@@ -1,0 +1,58 @@
+"""Local-only single-arm R1 inference in the OpenPI environment."""
+import argparse
+import io
+from pathlib import Path
+
+import numpy as np
+
+CONFIG = "pi05_robofactory_r1_atomic_v2"
+
+
+def predict(policy, states, cameras, prompts, seed, decision):
+    n = len(states)
+    if (not 1 <= n <= 4 or states.shape != (n, 8) or not np.isfinite(states).all()
+            or len(prompts) != n or cameras.shape != (1 if n == 1 else n + 1, 240, 320, 3)
+            or cameras.dtype != np.uint8):
+        raise ValueError("Unexpected observation layout")
+    actions = []
+    for i, prompt in enumerate(prompts):
+        example = dict(state=states[i], prompt=str(prompt),
+                       image={"base_0_rgb": cameras[0],
+                              "left_wrist_0_rgb": cameras[i+1] if n > 1 else np.zeros_like(cameras[0])},
+                       image_mask={"base_0_rgb": True, "left_wrist_0_rgb": n > 1})
+        noise = np.random.default_rng([seed, decision, i]).standard_normal((50, 32), dtype=np.float32)
+        actions.append(policy.infer(example, noise=noise)["actions"])
+    # The trained policy output transform has already restored absolute joint targets.
+    result = np.stack(actions, axis=1)
+    if result.shape != (50, n, 8) or not np.isfinite(result).all():
+        raise ValueError("Invalid R1 prediction")
+    return result
+
+
+def main():
+    from flask import Flask, jsonify, request
+    from openpi.policies.policy_config import create_trained_policy
+    from openpi.training.config import get_config
+    from ..serve import serve_with_port_file
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("port_file", type=Path)
+    args = parser.parse_args()
+    checkpoint = args.checkpoint.resolve(strict=True)
+    policy = create_trained_policy(get_config(CONFIG), checkpoint)
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 2000000
+
+    @app.post("/infer")
+    def infer():
+        with np.load(io.BytesIO(request.data), allow_pickle=False) as data:
+            actions = predict(policy, data["states"], data["cameras"], data["prompts"],
+                              int(data["seed"]), int(data["decision"]))
+        return jsonify(actions=actions.tolist(), checkpoint=str(checkpoint), config=CONFIG)
+
+    serve_with_port_file(app, 0, args.port_file)
+
+
+if __name__ == "__main__":
+    main()

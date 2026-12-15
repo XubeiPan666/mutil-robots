@@ -181,7 +181,12 @@ def main():
     parser.add_argument("--resolution", choices=RESOLUTIONS, default=RESOLUTIONS[0])
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--wrist-camera", action="store_true")
+    parser.add_argument("--r1-port", type=int, help="Pure R1 on localhost, no GPT")
+    parser.add_argument("--r1-prefix", type=int, default=10)
     args = parser.parse_args()
+    if args.r1_port is not None and (not 1 <= args.r1_port <= 65535 or not 1 <= args.r1_prefix <= 50
+                                     or args.wrist_camera or args.resolution != RESOLUTIONS[0]):
+        parser.error("R1 needs a valid port, prefix 1..50 and training cameras at 320x240")
     started = time.monotonic()
     pci = device()
     import gymnasium as gym
@@ -192,6 +197,8 @@ def main():
     meta = dict(task=args.task, seed=args.seed, model=MODEL, effort=EFFORT, smoke=args.smoke,
                 resolution=args.resolution, wrist_camera=args.wrist_camera,
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
+    if args.r1_port is not None:
+        meta.update(model="pi05_robofactory_r1_atomic_v2", effort=None)
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera):
@@ -202,12 +209,16 @@ def main():
     try:
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
-        if not args.smoke:
+        if args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if args.wrist_camera else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq,
                                 macro_block_size=2) as writer:
-            metrics = run(env, args, writer, reviewer)
+            if args.r1_port is not None:
+                from .r1 import run_r1
+                metrics = run_r1(env, args, writer)
+            else:
+                metrics = run(env, args, writer, reviewer)
         write_json(args.output / "metrics.json", dict(**meta, **metrics, seconds=time.monotonic()-started))
     finally:
         if reviewer:

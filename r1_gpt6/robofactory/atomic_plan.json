@@ -1,0 +1,454 @@
+{
+  "CameraAlignment": [
+    {
+      "duration": 53.5,
+      "prompts": [
+        "Move to your side of the camera.",
+        "Move to your side of the camera.",
+        "Grasp the meat."
+      ]
+    },
+    {
+      "duration": 20.0,
+      "prompts": [
+        "Hold position at your side of the camera.",
+        "Hold position at your side of the camera.",
+        "Grasp the meat."
+      ]
+    },
+    {
+      "duration": 31.0,
+      "prompts": [
+        "Lift your side of the camera.",
+        "Lift your side of the camera.",
+        "Lift the meat."
+      ]
+    }
+  ],
+  "LiftBarrier": [
+    {
+      "duration": 28.0,
+      "prompts": [
+        "Move to your end of the barrier.",
+        "Move to your end of the barrier."
+      ]
+    },
+    {
+      "duration": 20.0,
+      "prompts": [
+        "Grasp your end of the barrier.",
+        "Grasp your end of the barrier."
+      ]
+    },
+    {
+      "duration": 33.0,
+      "prompts": [
+        "Lift your end of the barrier.",
+        "Lift your end of the barrier."
+      ]
+    },
+    {
+      "duration": 20.0,
+      "prompts": [
+        "Hold your end of the barrier up.",
+        "Hold your end of the barrier up."
+      ]
+    }
+  ],
+  "LongPipelineDelivery": [
+    {
+      "duration": 71.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Pick up the shoe."
+      ]
+    },
+    {
+      "duration": 80.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Place the shoe at the next arm's pickup area."
+      ]
+    },
+    {
+      "duration": 38.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Recover."
+      ]
+    },
+    {
+      "duration": 76.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Pick up the shoe.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 88.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Place the shoe at the next arm's pickup area.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 37.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Recover.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 76.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Pick up the shoe.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 84.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Place the shoe at the next arm's pickup area.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 37.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Recover.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 76.0,
+      "prompts": [
+        "Pick up the shoe.",
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 94.0,
+      "prompts": [
+        "Place the shoe at the target marker.",
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 41.0,
+      "prompts": [
+        "Recover.",
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    }
+  ],
+  "PassShoe": [
+    {
+      "duration": 98.0,
+      "prompts": [
+        "Pick up the shoe.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 92.0,
+      "prompts": [
+        "Place the shoe at the next arm's pickup area.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 36.0,
+      "prompts": [
+        "Recover.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 80.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Pick up the shoe."
+      ]
+    },
+    {
+      "duration": 95.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Place the shoe at the target marker."
+      ]
+    }
+  ],
+  "PickMeat": [
+    {
+      "duration": 50.5,
+      "prompts": [
+        "Grasp the meat."
+      ]
+    },
+    {
+      "duration": 28.0,
+      "prompts": [
+        "Lift the meat."
+      ]
+    }
+  ],
+  "PlaceFood": [
+    {
+      "duration": 99.0,
+      "prompts": [
+        "Grasp the meat.",
+        "Grab the lid handle."
+      ]
+    },
+    {
+      "duration": 33.0,
+      "prompts": [
+        "Lift the meat.",
+        "Lift the lid."
+      ]
+    },
+    {
+      "duration": 85.5,
+      "prompts": [
+        "Place the meat in the pot.",
+        "Hold the lid open."
+      ]
+    },
+    {
+      "duration": 40.0,
+      "prompts": [
+        "Keep the gripper open.",
+        "Hold the lid open."
+      ]
+    }
+  ],
+  "StackCube": [
+    {
+      "duration": 54.0,
+      "prompts": [
+        "Pick up the blue cube."
+      ]
+    },
+    {
+      "duration": 68.0,
+      "prompts": [
+        "Place the blue cube on the magenta cube."
+      ]
+    }
+  ],
+  "StrikeCube": [
+    {
+      "duration": 76.0,
+      "prompts": [
+        "Grasp the hammer."
+      ]
+    },
+    {
+      "duration": 28.0,
+      "prompts": [
+        "Lift the hammer."
+      ]
+    },
+    {
+      "duration": 40.5,
+      "prompts": [
+        "Position the hammer above the cube."
+      ]
+    },
+    {
+      "duration": 14.0,
+      "prompts": [
+        "Strike the cube with the hammer."
+      ]
+    },
+    {
+      "duration": 20.0,
+      "prompts": [
+        "Hold the hammer."
+      ]
+    }
+  ],
+  "TakePhoto": [
+    {
+      "duration": 54.0,
+      "prompts": [
+        "Move to your side of the camera.",
+        "Move to your side of the camera.",
+        "Grasp the meat.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 43.0,
+      "prompts": [
+        "Hold position at your side of the camera.",
+        "Hold position at your side of the camera.",
+        "Grasp the meat.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 47.0,
+      "prompts": [
+        "Lift your side of the camera.",
+        "Lift your side of the camera.",
+        "Position the meat in front of the camera.",
+        "Wait for the other robots."
+      ]
+    },
+    {
+      "duration": 20.0,
+      "prompts": [
+        "Hold your side of the camera.",
+        "Hold your side of the camera.",
+        "Hold the meat.",
+        "Close the gripper."
+      ]
+    },
+    {
+      "duration": 37.0,
+      "prompts": [
+        "Hold your side of the camera.",
+        "Hold your side of the camera.",
+        "Hold the meat.",
+        "Move to the camera shutter."
+      ]
+    },
+    {
+      "duration": 14.0,
+      "prompts": [
+        "Hold your side of the camera.",
+        "Hold your side of the camera.",
+        "Hold the meat.",
+        "Press the camera shutter."
+      ]
+    }
+  ],
+  "ThreeRobotsStackCube": [
+    {
+      "duration": 60.0,
+      "prompts": [
+        "Grasp the blue cube.",
+        "Grasp the green cube.",
+        "Grasp the red cube."
+      ]
+    },
+    {
+      "duration": 51.0,
+      "prompts": [
+        "Lift the blue cube.",
+        "Lift the green cube.",
+        "Lift the red cube."
+      ]
+    },
+    {
+      "duration": 77.0,
+      "prompts": [
+        "Place the blue cube on the target marker.",
+        "Hold the green cube.",
+        "Hold the red cube."
+      ]
+    },
+    {
+      "duration": 57.0,
+      "prompts": [
+        "Recover.",
+        "Hold the green cube.",
+        "Hold the red cube."
+      ]
+    },
+    {
+      "duration": 72.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Place the green cube on the blue cube.",
+        "Hold the red cube."
+      ]
+    },
+    {
+      "duration": 52.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Recover.",
+        "Hold the red cube."
+      ]
+    },
+    {
+      "duration": 69.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Place the red cube on the green cube."
+      ]
+    },
+    {
+      "duration": 20.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Wait for the other robots.",
+        "Wait for the other robots."
+      ]
+    }
+  ],
+  "TwoRobotsStackCube": [
+    {
+      "duration": 58.0,
+      "prompts": [
+        "Grasp the blue cube.",
+        "Grasp the green cube."
+      ]
+    },
+    {
+      "duration": 30.0,
+      "prompts": [
+        "Lift the blue cube.",
+        "Lift the green cube."
+      ]
+    },
+    {
+      "duration": 64.0,
+      "prompts": [
+        "Place the blue cube on the target marker.",
+        "Hold the green cube."
+      ]
+    },
+    {
+      "duration": 44.0,
+      "prompts": [
+        "Recover.",
+        "Hold the green cube."
+      ]
+    },
+    {
+      "duration": 61.0,
+      "prompts": [
+        "Wait for the other robots.",
+        "Place the green cube on the blue cube."
+      ]
+    }
+  ]
+}
