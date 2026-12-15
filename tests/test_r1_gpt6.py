@@ -273,7 +273,8 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
     np.testing.assert_array_equal(selected[suffix:], proposal[suffix:budget])
 
 
-def test_plan_before_each_r1_call_and_review_without_phase_rules(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ["plan_correct", "plan_only"])
+def test_plan_before_each_r1_call_without_phase_rules(tmp_path, monkeypatch, stage):
     from pathlib import Path
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"))
@@ -294,6 +295,7 @@ def test_plan_before_each_r1_call_and_review_without_phase_rules(tmp_path, monke
             return dict(request_id=req["request_id"], left=commands[i], right="Hold the drawer open.", reason="Retry")
 
         def review(self, req, images):
+            assert stage == "plan_correct"
             events.append("review")
             assert "next_phase" not in decision_schema(req)["properties"]
             assert req["instructions"]["left"] == commands[req["step_id"]]
@@ -321,13 +323,22 @@ def test_plan_before_each_r1_call_and_review_without_phase_rules(tmp_path, monke
     monkeypatch.setattr(execution, "sample_progress", lambda *args: None)
     monkeypatch.setattr(execution, "finalize_episode_metrics", lambda *args, **kwargs: {})
     monkeypatch.setattr(execution, "waypoint_commands", lambda planner, start, target: target[None, :])
-    controller = Coordinator("plan_correct", GPT(), tmp_path, 5, "indomain", 1000, FakeArm, release_policy="matched50")
+    controller = Coordinator(stage, GPT(), tmp_path, 5, "indomain", 1000, FakeArm, release_policy="matched50")
     controller.task = "place_object_bowl_cabinet"
     args = SimpleNamespace(seed=1000, status="", phase_config=None)
     metrics = execution.run_episode(args, env, planner, "test", None, controller, None, {}, scene(),
                                     forbidden, infer, lambda *args: scene(), forbidden, 4000, 52)
-    assert events == ["plan", "infer", "review"] * 2
-    assert metrics["gpt_calls"] == 4 and metrics["r1_predictions"] == 2
+    assert metrics["gpt_plans"] == metrics["r1_predictions"] == 2
+    if stage == "plan_only":
+        assert events == ["plan", "infer"] * 2
+        assert metrics["gpt_calls"] == 2 and metrics["gpt_reviews"] == 0
+        assert not list(tmp_path.glob("decision_*/review.json"))
+        for i, count in enumerate((50, 2)):
+            folder = tmp_path / f"decision_{i:04d}"
+            np.testing.assert_array_equal(np.load(folder / "selected.npy"), candidate()[:count])
+    else:
+        assert events == ["plan", "infer", "review"] * 2
+        assert metrics["gpt_calls"] == 4 and metrics["gpt_reviews"] == 2
 
 
 def test_world_frame_bounded_step_tracks_from_measured_joints():

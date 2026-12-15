@@ -4,6 +4,7 @@ import numpy as np
 
 from script.MACG.eval_common.eval_hooks import finalize_episode_metrics, sample_progress
 
+from .controller import PLANNING_STAGES
 
 ARMS = ("panda-0", "panda-1")
 
@@ -29,7 +30,7 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
     end_reason = None
     try:
         while end_reason is None:
-            if hybrid.stage == "plan_correct":
+            if hybrid.stage in PLANNING_STAGES:
                 example["task"] = hybrid.plan_instructions(planner, example, steps, max_sim_steps)
             candidate = None
             if hybrid.needs_r1():
@@ -83,7 +84,7 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
             )
             if end_reason:
                 break
-            if hybrid.stage == "plan_correct":
+            if hybrid.stage in PLANNING_STAGES:
                 example = build_input(observation, *controls, "")
                 continue
             if hybrid.stage == "schedule":
@@ -102,9 +103,10 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
                        policy_waypoints=waypoints, max_waypoints=waypoint_budget, r1_predictions=predictions)
         if hybrid.stage == "generate":
             metrics["gpt_calls"] = hybrid.index
-        if hybrid.stage == "plan_correct":
-            metrics.update(instruction_source="gpt", gpt_plans=predictions, gpt_reviews=hybrid.index,
-                           gpt_calls=predictions + hybrid.index)
+        if hybrid.stage in PLANNING_STAGES:
+            reviews = hybrid.index if hybrid.stage == "plan_correct" else 0
+            metrics.update(instruction_source="gpt", gpt_plans=predictions, gpt_reviews=reviews,
+                           gpt_calls=predictions + reviews)
         return metrics
     finally:
         env.close()

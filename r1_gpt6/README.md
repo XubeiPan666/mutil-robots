@@ -16,6 +16,7 @@
 | observe（A） | 记录判断和建议，执行原始 R1 | 50 |
 | prefix | 无，检验缩短前缀本身的影响 | 默认 5 |
 | correct（B） | 沿用官方阶段，选择 student、edit 或 eef | student 1–15，edit/eef 1–5，由 GPT 选择 |
+| plan_only | 碗入柜对照组。GPT 只给两臂下指令，R1 直接执行，每轮不做动作审查 | matched50 |
 | plan_correct | 仅用于 place_object_bowl_cabinet。每轮 GPT 先选两条原子指令，R1 预测后 GPT 再审查。首轮也跳过规则调度 | 支持 matched50 |
 | schedule（C） | 在 B 上增加下一阶段选择，范围限定为该条件 YAML 的阶段 | 同 B |
 
@@ -115,6 +116,11 @@ label or seed. Future phase instructions are only available in schedule mode.
 
 To match the fixed release length from the earlier Stack Cubes experiment,
 add `--release-policy matched50` to a `--stage correct` rollout for any task.
+
+For the planning-only ablation, use `--task place_object_bowl_cabinet --stage plan_only`.
+Each round uses one GPT plan followed by the original R1 chunk (up to 50 waypoints).
+No action preview goes to GPT. Compare `selected.npy` with the executed prefix of `r1.npy`
+and verify `gpt_reviews=0` in the episode metrics.
 
 For the bowl-in-drawer experiment, use `--task place_object_bowl_cabinet --stage plan_correct --release-policy matched50`.
 The planner receives RGB and robot measurements before R1, plus the previous decision and execution when available.

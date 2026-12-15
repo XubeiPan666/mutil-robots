@@ -13,7 +13,7 @@ import numpy as np
 import requests
 
 from . import R1_CONFIG
-from .controller import CAMERAS, Coordinator, write_json
+from .controller import CAMERAS, PLANNING_STAGES, Coordinator, write_json
 from .generate import GENERATION_INSTRUCTIONS, GENERATION_TIMEOUT, GenerationController, MAX_WAYPOINTS_PER_TURN
 from .reviewer import ApiReviewer, CodexReviewer, INSTRUCTIONS, MODEL, EFFORT, png
 from .tasks import TASKS
@@ -51,11 +51,11 @@ class R1Client:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True,
-                        choices=["baseline", "observe", "prefix", "correct", "plan_correct", "schedule", "generate"])
+                        choices=["baseline", "observe", "prefix", "correct", *PLANNING_STAGES, "schedule", "generate"])
     parser.add_argument("--task", choices=TASKS, default="stack_cubes")
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
     parser.add_argument("--release-policy", choices=["matched50"],
-                        help="Correction modes only: release the full chunk and let GPT select the edited prefix")
+                        help="Release the full chunk, with prefix edits only in correction modes")
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5, help="Fixed length for the pure R1 prefix stage")
     parser.add_argument("--output", type=Path, required=True, help="New directory for this episode")
@@ -65,10 +65,12 @@ def main():
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
     args = parser.parse_args()
-    if args.release_policy and args.stage not in ("correct", "plan_correct"):
-        parser.error("--release-policy requires correct or plan_correct")
-    if args.stage == "plan_correct" and args.task != "place_object_bowl_cabinet":
-        parser.error("plan_correct currently supports place_object_bowl_cabinet only")
+    if args.release_policy and args.stage not in ("correct", *PLANNING_STAGES):
+        parser.error("--release-policy requires correct, plan_correct or plan_only")
+    if args.stage in PLANNING_STAGES and args.task != "place_object_bowl_cabinet":
+        parser.error(f"{args.stage} currently supports place_object_bowl_cabinet only")
+    if args.stage == "plan_only":
+        args.release_policy = "matched50"
     task = TASKS[args.task]
     if args.condition not in task.conditions:
         parser.error(f"{args.task} supports conditions: {task.conditions}")
@@ -96,7 +98,7 @@ def main():
         evaluator = import_module(task.evaluator)
 
         evaluator.client = client
-        uses_gpt = generates or args.stage in ("observe", "correct", "plan_correct", "schedule")
+        uses_gpt = generates or args.stage in ("observe", "correct", *PLANNING_STAGES, "schedule")
         write_json(
             out / "run.json",
             dict(
@@ -117,7 +119,13 @@ def main():
         )
         if uses_gpt:
             instructions = GENERATION_INSTRUCTIONS if generates else INSTRUCTIONS
-            if args.stage == "plan_correct":
+            if args.stage == "plan_only":
+                instructions = (
+                    "On PLAN choose the two R1 instructions from the supplied vocabulary based on observations. "
+                    "Respond only with the plan schema. Compare previous and current RGB images, robot state "
+                    "and executed commands. Negative gripper commands close, positive open. Do not use tools."
+                )
+            elif args.stage == "plan_correct":
                 instructions = (
                     "Alternate PLAN and REVIEW calls. On PLAN choose the two R1 instructions from "
                     "the supplied vocabulary based on observations. Respond only with the plan schema. "

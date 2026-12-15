@@ -12,6 +12,7 @@ from .upstream.gate_assessment import validate_assessment
 from .upstream.validation import validate_response
 
 ARMS = ("left", "right")
+PLANNING_STAGES = ("plan_correct", "plan_only")
 CAMERAS = ("global_image", "image_agent0", "image_agent1")
 
 
@@ -111,7 +112,7 @@ class Coordinator:
 
     def plan_instructions(self, planner, example, sim_step, max_sim_steps):
         """Ask GPT before each R1 call, without phase IDs, simulator truth or a candidate."""
-        if self.task != "place_object_bowl_cabinet" or self.stage != "plan_correct":
+        if self.task != "place_object_bowl_cabinet" or self.stage not in PLANNING_STAGES:
             raise ValueError("Unsupported instruction planning task")
         folder = self.directory / f"decision_{self.index:04d}"
         folder.mkdir()
@@ -142,7 +143,16 @@ class Coordinator:
         if (plan.get("request_id") != request["request_id"] or not isinstance(plan.get("reason"), str)
                 or any(plan.get(name) not in BOWL_COMMANDS[name] for name in ARMS)):
             raise ValueError("Invalid or stale GPT instruction plan")
-        return f"{plan['left']} | {plan['right']}"
+        prompt = f"{plan['left']} | {plan['right']}"
+        if self.stage == "plan_only":
+            self.previous_images = {key: images["current_" + key] for key in CAMERAS}
+            self.previous = dict(
+                current_state={name: robot[name]["joints_and_fingers"] for name in ARMS},
+                current_eef={name: robot[name]["tcp"] for name in ARMS},
+                prompt=prompt,
+                source=self.stage,
+            )
+        return prompt
 
     def needs_r1(self):
         return True
@@ -157,6 +167,15 @@ class Coordinator:
         if self.stage == "prefix":
             return candidate[: min(self.prefix, remaining)]
         folder = self.directory / f"decision_{self.index:04d}"
+        if self.stage == "plan_only":
+            # Do not preview or send the R1 trajectory to GPT in this ablation.
+            if self.previous is None or self.previous["prompt"] != example["task"] or "execution" in self.previous:
+                raise ValueError("A fresh GPT instruction pair is required before R1 execution")
+            self.selected = candidate[:remaining]
+            self.previous["selected_steps"] = len(self.selected)
+            np.save(folder / "r1.npy", candidate)
+            self.index += 1
+            return self.selected
         if self.stage != "plan_correct":
             folder.mkdir()
         arms = [self.arm_factory(planner.planner[i], planner.env_agent[i]) for i in range(2)]
@@ -234,7 +253,7 @@ class Coordinator:
     def record_execution(self, waypoints, sim_steps, ended, last0, last1, grippers, success, terminated, truncated):
         if self.previous is None:
             return
-        if self.corrections:
+        if self.corrections or self.stage == "plan_only":
             np.save(self.directory / f"decision_{self.index - 1:04d}" / "selected.npy", self.selected[:waypoints])
         result = dict(
             waypoints_started=waypoints,
