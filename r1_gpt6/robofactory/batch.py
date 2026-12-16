@@ -12,14 +12,14 @@ import time
 
 from .tasks import TASKS
 from .phases import CONTROLLERS
-from .rollout import RESOLUTIONS
+from .rollout import RESOLUTIONS, add_gpt_options, check_gpt_options
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("root", type=Path)
     p.add_argument("--smoke", action="store_true")
-    p.add_argument("--wrist-camera", action="store_true")
+    add_gpt_options(p)
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--episodes", type=int, default=1, help="Consecutive seeds per task")
     p.add_argument("--retries", type=int, default=0, help="Retry unscored errors only")
@@ -29,6 +29,7 @@ def main():
     p.add_argument("--r1-prefix", type=int)
     p.add_argument("--r1-controller", choices=[*CONTROLLERS, "plan_correct"], default="legacy")
     args = p.parse_args()
+    check_gpt_options(p, args)
     hybrid = args.r1_controller == "plan_correct"
     if args.episodes < 1 or args.retries < 0:
         p.error("Invalid episodes or retries")
@@ -39,7 +40,7 @@ def main():
     if args.r1_port is None and args.r1_controller != "legacy":
         p.error("--r1-controller requires --r1-port")
     if args.r1_port is not None:
-        if args.wrist_camera or args.resolutions or any(not 1 <= port <= 65535 for port in args.r1_port):
+        if args.resolutions or any(not 1 <= port <= 65535 for port in args.r1_port):
             p.error("Use the training cameras and a valid local R1 port")
         if not 1 <= args.r1_prefix <= 50 or len(args.r1_port) > len(args.gpus):
             p.error("Use prefix 1..50 and at least one simulator per service")
@@ -49,8 +50,11 @@ def main():
     sizes = args.resolutions or [RESOLUTIONS[0]]
     if len(set(sizes)) != len(sizes):
         p.error("Duplicate resolutions")
-    parent = args.root.resolve() / ("wrist" if args.wrist_camera else "")
-    roots = {size: parent / (size if args.resolutions or args.wrist_camera else "") /
+    camera_dir = "acg_wrist" if args.acg_wrist else "wrist" if args.wrist_camera else ""
+    parent = args.root.resolve() / camera_dir
+    if args.max_sim_steps is not None:
+        parent /= f"steps_{args.max_sim_steps}"
+    roots = {size: parent / (size if args.resolutions or camera_dir else "") /
              ("smoke" if args.smoke else "live") for size in sizes}
     for root in roots.values():
         root.mkdir(parents=True, exist_ok=True)
@@ -89,6 +93,10 @@ def main():
                     cmd.append("--smoke")
                 if args.wrist_camera:
                     cmd.append("--wrist-camera")
+                if args.acg_wrist:
+                    cmd.append("--acg-wrist")
+                if args.max_sim_steps is not None:
+                    cmd.extend(["--max-sim-steps", str(args.max_sim_steps)])
                 print(f"START {task} {seed} {size} {uuid}", flush=True)
                 with (attempt / "run.log").open("w") as log:
                     result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT,

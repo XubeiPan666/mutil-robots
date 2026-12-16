@@ -16,9 +16,23 @@ def camera_names(n, wrist):
     return names
 
 
-def wrist_configs(agent, size):
+def wrist_configs(agent, size, *, acg=False):
     from mani_skill.sensors.camera import CameraConfig
     from mani_skill.utils.sapien_utils import look_at
+
+    arms = getattr(agent, "agents", [agent])
+    if acg:
+        import sapien
+
+        # ACG-Bench sensor pose in the TCP frame (metres, quaternion wxyz).
+        return [
+            CameraConfig(
+                uid=f"wrist_camera_agent{i}",
+                pose=sapien.Pose([0.05, 0, -0.06], [0, 0.675590, 0, 0.737277]),
+                mount=arm.tcp, fov=math.radians(120), near=0.01, far=10, **size,
+            )
+            for i, arm in enumerate(arms)
+        ]
 
     # The Panda fingers open along hand Y, and the TCP is along hand Z.
     return [
@@ -28,14 +42,14 @@ def wrist_configs(agent, size):
             mount=arm.robot.links_map["panda_hand"],
             fov=math.pi / 2, near=0.01, far=10, **size,
         )
-        for i, arm in enumerate(getattr(agent, "agents", [agent]))
+        for i, arm in enumerate(arms)
     ]
 
 
 @contextmanager
-def sensor_variant(env_id, size, enabled):
+def sensor_variant(env_id, size, enabled, *, acg=False):
     """Scope registration to gym.make inside the single-episode worker."""
-    if not enabled:
+    if not (enabled or acg):
         yield
         return
     from mani_skill.utils.registration import REGISTERED_ENVS
@@ -45,7 +59,7 @@ def sensor_variant(env_id, size, enabled):
     class WithWrist(original.cls):
         @property
         def _default_sensor_configs(self):
-            return [*super()._default_sensor_configs, *wrist_configs(self.agent, size)]
+            return [*super()._default_sensor_configs, *wrist_configs(self.agent, size, acg=acg)]
 
     variant = copy(original)
     variant.cls = WithWrist

@@ -22,6 +22,37 @@ from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
 
 
+def add_gpt_options(parser):
+    cams = parser.add_mutually_exclusive_group()
+    cams.add_argument("--wrist-camera", action="store_true", help="Original 90 degree hand camera")
+    cams.add_argument("--acg-wrist", action="store_true", help="ACG 120 degree TCP camera on every arm")
+    parser.add_argument("--max-sim-steps", type=int, help="Override the task limit in env.step calls")
+
+
+def check_gpt_options(parser, args):
+    if args.max_sim_steps is not None and args.max_sim_steps < 1:
+        parser.error("--max-sim-steps must be positive")
+    if args.r1_port is not None and (args.wrist_camera or args.acg_wrist or args.max_sim_steps is not None):
+        parser.error("Wrist views and custom time limits are for pure GPT only")
+
+
+def episode_limit(env, task, requested):
+    if requested is None:
+        from mani_skill.utils.registration import REGISTERED_ENVS
+        return REGISTERED_ENVS[task + "-rf"].max_episode_steps
+
+    # ManiSkill's time limit wrapper overrides the registered default at gym.make().
+    wrapper = env
+    limits = []
+    while wrapper is not env.unwrapped:
+        if "_max_episode_steps" in vars(wrapper):
+            limits.append(wrapper._max_episode_steps)
+        wrapper = wrapper.env
+    if not limits or any(x != requested for x in limits):
+        raise RuntimeError(f"Expected {requested} control steps, environment limits are {limits}")
+    return requested
+
+
 def sensor_size(resolution):
     width, height = map(int, resolution.split("x"))
     return dict(width=width, height=height)
@@ -87,8 +118,7 @@ def run(env, args, writer, reviewer):
         raise RuntimeError("Arm layout mismatch")
     solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                           base_pose=[a.robot.pose for a in agents])
-    from mani_skill.utils.registration import REGISTERED_ENVS
-    limit = REGISTERED_ENVS[args.task + "-rf"].max_episode_steps
+    limit = episode_limit(env, args.task, args.max_sim_steps)
     dt = 1 / base.control_freq
     previous, old, end = None, {}, None
     steps = calls = count = retries = 0
@@ -100,7 +130,7 @@ def run(env, args, writer, reviewer):
         state = {key: dict(q=arm.q.tolist(), tcp=pose(arm.measured), base=pose(arm.base))
                  for key, arm in zip(names, arms)}
         frames = {k: v["rgb"][0].cpu().numpy().copy() for k, v in obs["sensor_data"].items()}
-        if set(frames) != camera_names(n, args.wrist_camera):
+        if set(frames) != camera_names(n, args.wrist_camera or args.acg_wrist):
             raise ValueError(f"Unexpected camera layout: {list(frames)}")
         size = sensor_size(args.resolution)
         if any(frame.shape != (size["height"], size["width"], 3) for frame in frames.values()):
@@ -182,11 +212,12 @@ def main():
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--resolution", choices=RESOLUTIONS, default=RESOLUTIONS[0])
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--wrist-camera", action="store_true")
+    add_gpt_options(parser)
     parser.add_argument("--r1-port", type=int, help="R1 inference service on localhost")
     parser.add_argument("--r1-prefix", type=int)
     parser.add_argument("--r1-controller", choices=[*CONTROLLERS, "plan_correct"], default="legacy")
     args = parser.parse_args()
+    check_gpt_options(parser, args)
     hybrid = args.r1_controller == "plan_correct"
     if args.r1_prefix is None:
         args.r1_prefix = 50 if hybrid else 10
@@ -195,7 +226,7 @@ def main():
     if args.r1_port is None and args.r1_controller != "legacy":
         parser.error("--r1-controller requires --r1-port")
     if args.r1_port is not None and (not 1 <= args.r1_port <= 65535 or not 1 <= args.r1_prefix <= 50
-                                     or args.wrist_camera or args.resolution != RESOLUTIONS[0]):
+                                     or args.resolution != RESOLUTIONS[0]):
         parser.error("R1 needs a valid port, prefix 1..50 and training cameras at 320x240")
     started = time.monotonic()
     pci = device()
@@ -205,7 +236,8 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=False)
     meta = dict(task=args.task, seed=args.seed, model=MODEL, effort=EFFORT, smoke=args.smoke,
-                resolution=args.resolution, wrist_camera=args.wrist_camera,
+                resolution=args.resolution, wrist_camera=args.wrist_camera or args.acg_wrist,
+                wrist_mount="acg_tcp" if args.acg_wrist else "hand" if args.wrist_camera else None,
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
     if args.r1_port is not None:
         if hybrid:
@@ -213,10 +245,13 @@ def main():
                         release_policy="matched50", reviewer_backend="codex")
         else:
             meta.update(model=R1_CONFIG, effort=None, controller=args.r1_controller)
+    if args.max_sim_steps is not None:
+        meta["max_sim_steps"] = args.max_sim_steps
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
-    with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera):
+    with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera, acg=args.acg_wrist):
         env = gym.make(args.task + "-rf", config=os.path.abspath(f"robofactory/configs/table/{config}.yaml"),
+                       max_episode_steps=args.max_sim_steps,
                        obs_mode="rgb", control_mode="pd_joint_pos", render_mode="rgb_array", reward_mode="none",
                        sensor_configs=sensor_size(args.resolution), sim_backend="cpu", render_backend="cuda:0")
     reviewer = None
@@ -227,7 +262,7 @@ def main():
             from .hybrid import INSTRUCTIONS
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=INSTRUCTIONS)
         elif args.r1_port is None and not args.smoke:
-            instructions = PROMPT + WRIST_PROMPT if args.wrist_camera else PROMPT
+            instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         with imageio.get_writer(str(args.output / "episode.mp4"), fps=env.unwrapped.control_freq,
                                 macro_block_size=2) as writer:

@@ -27,6 +27,9 @@ def test_resolution_queue_resume(tmp_path, monkeypatch):
         size = cmd[cmd.index("--resolution") + 1]
         path = Path(cmd[5])
         root = tmp_path / "wrist" if "--wrist-camera" in cmd else tmp_path
+        if "--acg-wrist" in cmd:
+            assert cmd[cmd.index("--max-sim-steps") + 1] == "4000"
+            root = tmp_path / "acg_wrist" / "steps_4000"
         assert path.is_relative_to(root / size / "live" / "1000" / cmd[4])
         path.mkdir()
         (path / "metrics.json").write_text('{"success":false}')
@@ -42,6 +45,16 @@ def test_resolution_queue_resume(tmp_path, monkeypatch):
     batch.main()
     batch.main()
     assert len(calls) == len(set(calls)) == 44
+    calls.clear()
+    sys.argv[:] = ["batch", str(tmp_path), "--gpus", "gpu", "--acg-wrist", "--max-sim-steps", "4000"]
+    batch.main()
+    batch.main()
+    assert len(calls) == len(set(calls)) == 11
+    assert {size for _, size in calls} == {"320x240"}
+    for extra in (["--wrist-camera"], ["--max-sim-steps", "0"], ["--r1-port", "6000"]):
+        monkeypatch.setattr(sys, "argv", sys.argv[:7] + extra)
+        with pytest.raises(SystemExit, match="2"):
+            batch.main()
 
 
 def test_wrist_variant_restores_registration(monkeypatch):
@@ -56,10 +69,23 @@ def test_wrist_variant_restores_registration(monkeypatch):
     spec = SimpleNamespace(cls=Original)
     registry = {"demo": spec}
     monkeypatch.setitem(sys.modules, "mani_skill.utils.registration", SimpleNamespace(REGISTERED_ENVS=registry))
-    monkeypatch.setattr(wc, "wrist_configs", lambda agent, size: ["wrist_camera_agent0"])
+    monkeypatch.setattr(wc, "wrist_configs", lambda agent, size, acg: ["wrist_camera_agent0"])
     with pytest.raises(RuntimeError):
         with wc.sensor_variant("demo", {}, True):
             assert set(registry["demo"].cls()._default_sensor_configs) == wc.camera_names(1, True)
             raise RuntimeError("simulator failed")
     assert registry["demo"] is spec
     assert set(spec.cls()._default_sensor_configs) == wc.camera_names(1, False)
+
+
+def test_reject_early_truncation():
+    from types import SimpleNamespace
+    from r1_gpt6.robofactory.rollout import episode_limit
+
+    base = object()
+    inner = SimpleNamespace(env=base, _max_episode_steps=200)
+    env = SimpleNamespace(env=inner, unwrapped=base, _max_episode_steps=4000)
+    with pytest.raises(RuntimeError, match="200"):
+        episode_limit(env, "StackCube", 4000)
+    inner._max_episode_steps = 4000
+    assert episode_limit(env, "StackCube", 4000) == 4000

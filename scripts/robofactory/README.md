@@ -92,3 +92,18 @@ measured_widths 中，以米计。模型、相机、评分与步数上限保持�
 双服务模式将两个推理 GPU 的完整 UUID 用英文逗号连接，作为 eval_r1.sh 的第二个参数。
 后续每个仿真 GPU 单独传入一个 UUID，按顺序轮流分给推理服务。推理卡支持 RTX A6000 和 RTX 3090，
 仿真卡使用 RTX 3090。R1_PREFIX 默认为 10，阶段切换或回合结束时提前停止当前动作段。
+
+### 纯 GPT 的腕部视角和控制步预算
+
+在原版 RoboFactory 的 upstream 目录运行，确保研究仓库和当前目录均在 PYTHONPATH 中。
+以下配置保留固定相机，另在每只臂的 TCP 上加装 ACG 的 120° 腕部相机。
+
+```bash
+python -m r1_gpt6.robofactory.batch "$RUN" --gpus "$GPU_UUID" \
+  --seed 1000 --episodes 1 --acg-wrist --resolutions 320x240 --max-sim-steps 4000
+python -m r1_gpt6.robofactory.report "$RUN/acg_wrist/steps_4000/320x240/live/1000"
+```
+
+每次 env.step() 计一个控制步，成功或正常终止时提前结束。省略 --max-sim-steps
+沿用各任务原始时限。--wrist-camera 保留旧版 90° 手部机位，两个机位开关互斥。
+加 --smoke 只检查一次控制步，不调用 GPT，结果写入单独的 smoke 目录。
