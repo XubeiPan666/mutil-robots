@@ -29,3 +29,15 @@ POLICY_UUIDS is a comma-separated string. SIM_UUIDS is a Bash array with one UUI
 reason before moving that file aside to resume. Each launch skips all previously scored
 task/seed pairs including timeouts. The report uses environment success, and lists the
 number scored separately from successes.
+
+For the wrist-camera run, set `RF_ACG_WRIST=1 RF_MAX_SIM_STEPS=4000` in the
+environment of eval_r1.sh. Both PLAN and REVIEW receive the fixed views and a
+320x240 TCP view per arm. R1 keeps the original training views. The simulator
+and both GPT requests use the same control-step limit. For this combination
+the stop file and 1000 seed report are under the following paths.
+
+```bash
+variant="$RF_RESULTS/plan_correct/acg_wrist/steps_4000"
+python3 -m r1_gpt6.robofactory.report "$variant/320x240/live/1000"
+# To pause after active episodes finish, create "$variant/stop".
+```

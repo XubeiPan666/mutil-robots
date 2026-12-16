@@ -32,8 +32,11 @@ def add_gpt_options(parser):
 def check_gpt_options(parser, args):
     if args.max_sim_steps is not None and args.max_sim_steps < 1:
         parser.error("--max-sim-steps must be positive")
-    if args.r1_port is not None and (args.wrist_camera or args.acg_wrist or args.max_sim_steps is not None):
-        parser.error("Wrist views and custom time limits are for pure GPT only")
+    if args.r1_port is not None:
+        if args.wrist_camera:
+            parser.error("The original hand camera is for pure GPT only")
+        if args.r1_controller != "plan_correct" and (args.acg_wrist or args.max_sim_steps is not None):
+            parser.error("Use plan_correct or pure GPT for ACG wrist views and custom time limits")
 
 
 def episode_limit(env, task, requested):
@@ -260,7 +263,8 @@ def main():
             raise RuntimeError("Wrong render device")
         if hybrid:
             from .hybrid import INSTRUCTIONS
-            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=INSTRUCTIONS)
+            instructions = INSTRUCTIONS + WRIST_PROMPT if args.acg_wrist else INSTRUCTIONS
+            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
@@ -268,7 +272,7 @@ def main():
                                 macro_block_size=2) as writer:
             if args.r1_port is not None:
                 from .r1 import run_r1
-                metrics = run_r1(env, args, writer, reviewer)
+                metrics = run_r1(env, args, writer, reviewer, limit=episode_limit(env, args.task, args.max_sim_steps))
             else:
                 metrics = run(env, args, writer, reviewer)
         pending = args.output / "metrics.json.tmp"

@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from r1_gpt6.robofactory import batch, hybrid
+from r1_gpt6.robofactory.r1 import frames
+from r1_gpt6.robofactory.wrist_camera import camera_names
 from r1_gpt6.robofactory.tasks import TASKS
 
 
@@ -17,7 +19,9 @@ def test_dynamic_review(task, tmp_path, monkeypatch):
     names = [f"panda-{i}" for i in range(n)]
     camera = np.zeros((8, 8, 3), dtype=np.uint8)
     rgb = SimpleNamespace(cpu=lambda: SimpleNamespace(numpy=lambda: camera))
-    obs = dict(sensor_data={"head_camera": {"rgb": [rgb]}})
+    views = camera_names(n, True)
+    obs = dict(sensor_data={v: {"rgb": [rgb]} for v in views})
+    assert len(frames(obs, n)) == len(views) - n
     candidate = np.zeros((50, n, 8), dtype=np.float32)
     candidate[:, :, 0] = np.arange(n)
     pose = dict(position=[0., 0., 0.], quaternion_wxyz=[1., 0., 0., 0.], gripper_closed=False)
@@ -39,7 +43,7 @@ def test_dynamic_review(task, tmp_path, monkeypatch):
         def review_content(self, text, images, schema):
             fields = schema["properties"]
             rid = fields["request_id"]["enum"][0]
-            assert len(images) == 1
+            assert set(images) == {"current_" + v for v in views}
             if "arm_behavior" not in fields:
                 req = json.loads(text)
                 assert req["operation"] == "PLAN" and req["previous"] is None
@@ -77,9 +81,12 @@ def test_dynamic_review(task, tmp_path, monkeypatch):
     assert controller.calls == 2
 
 
-def test_seed_batch_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wrist", [False, True])
+def test_seed_batch_resume(tmp_path, monkeypatch, wrist):
     monkeypatch.setattr(sys, "argv", ["batch", str(tmp_path), "--episodes", "2", "--r1-port", "10",
                                       "--r1-controller", "plan_correct", "--gpus", "gpu0"])
+    if wrist:
+        sys.argv.extend(["--acg-wrist", "--max-sim-steps", "4000"])
     cases = []
 
     def run(cmd, **kwargs):
@@ -87,6 +94,11 @@ def test_seed_batch_resume(tmp_path, monkeypatch):
         assert cmd[cmd.index("--r1-prefix")+1] == "50"
         cases.append((cmd[4], seed))
         folder = Path(cmd[5])
+        if wrist:
+            assert "--acg-wrist" in cmd and cmd[cmd.index("--max-sim-steps")+1] == "4000"
+            assert folder.is_relative_to(tmp_path / "plan_correct/acg_wrist/steps_4000/320x240/live")
+        else:
+            assert "--acg-wrist" not in cmd and "--max-sim-steps" not in cmd
         folder.mkdir()
         (folder / "metrics.json").write_text('{"success":false}')
         return SimpleNamespace(returncode=0)

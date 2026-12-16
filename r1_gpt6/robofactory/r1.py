@@ -6,6 +6,7 @@ import numpy as np
 from ..controller import write_json
 from .phases import CONTROLLERS
 from .tasks import TASKS
+from .wrist_camera import camera_names
 
 
 def proprio(obs, names):
@@ -25,14 +26,17 @@ def frames(obs, n):
     return np.stack([obs["sensor_data"][name]["rgb"][0].cpu().numpy() for name in views])
 
 
-def run_r1(env, args, writer, reviewer=None):
+def run_r1(env, args, writer, reviewer=None, *, limit):
     import requests
-    from mani_skill.utils.registration import REGISTERED_ENVS
 
     n = TASKS[args.task][0]
     names = [f"panda-{i}" for i in range(n)]
-    limit = REGISTERED_ENVS[args.task + "-rf"].max_episode_steps
     obs, _ = env.reset(seed=args.seed)
+    if args.acg_wrist:
+        # GPT uses all sensors. Keep frames() restricted to the fixed views used in R1 training.
+        sensors = obs["sensor_data"]
+        if set(sensors) != camera_names(n, True) or any(v["rgb"].shape[1:] != (240, 320, 3) for v in sensors.values()):
+            raise ValueError("Expected fixed and ACG wrist views at 320x240")
     state = proprio(obs, names)
     hybrid = None
     if args.r1_controller == "plan_correct":
