@@ -19,6 +19,24 @@ python scripts/robofactory/annotate_r1.py \
 
 专家移动一只臂时下发规划关节目标，空闲臂和开合夹爪阶段沿用当前实测关节角。标注器将目标与同一帧的实测角比较，以规划段第一帧重用实测起点的约定恢复运动边界。夹爪阶段用实际连续命令区间。这里标注的是专家下发的操作；物体接触和任务成功需要单独检查。
 
+## V3 单卡 R1 Skill-LoRA 对照实验
+
+在仓库根目录、训练 Python 环境下运行。先设置 `PROJECT_WS`、`FUTURE_PI05_PARAMS` 和一张卡的 `CUDA_VISIBLE_DEVICES` UUID。确保本仓库、`src` 和 `packages/openpi-client/src` 位于 PYTHONPATH 最前。
+
+```bash
+export WANDB_MODE=offline
+python -m scripts.robofactory.train_skill_r1 --probe --exp-name skill-v3-probe \
+    --checkpoint-base-dir "$PROJECT_WS/logs/skill-v3-probe"
+python -m scripts.robofactory.train_skill_r1 --exp-name skill-v3-full \
+    --checkpoint-base-dir "$PROJECT_WS/checkpoints"
+```
+
+短测用真实模型训练 5 步，正式实验从 π0.5 基座独立开始。默认 30000 步、每 5000 步保存、种子 42、批量 32、预测 50 步。必须准备 `datasets/robofactory_r1_instructions_atomic_v3` 和其中的 `atomic_plan.json`，沿用 V2 的状态与动作统计。入口检查 1650 条标注、逐臂样本数和全部 31 条指令的实际数据变换。
+
+配置为 `pi05_robofactory_r1_skill_lora_atomic_v3`。每只臂按序列起点的指令选择一个技能，50 步内保持不变，跨段采样方式与共享 R1 一致。技能顺序见 `src/openpi/policies/robofactory_policy.py` 中的 SKILLS。10 套 Rank 4、Alpha 16 的 LoRA 覆盖动作专家的注意力与前馈层，视觉语言 LoRA 和动作输入输出层跨技能共享。采样权重与 AdamW 保持原设置。
+
+评测时 `eval_r1.sh` 根据标准检查点目录选择新配置。自定义目录需设置 `RF_R1_CONFIG=pi05_robofactory_r1_skill_lora_atomic_v3`。规则控制器和 GPT 选词使用同一份 V3 阶段表。拾取切换结合夹爪、关节变化及示范时长估计，不能证明物体实际抬起。未指定新配置时仍走 V2。
+
 ## R1 混合训练入口
 
 配置名为 `pi05_robofactory_r1_atomic_v2`，使用现有的 `scripts/train.py`。Alex 上从 `PROJECT_WS` 定位原版 HDF5、atomic_v2 和独立的归一化资产。旧 ACG-Bench 的配置名沿用 `pi05_intent_ar_r1_no_comm_fixed_order`。

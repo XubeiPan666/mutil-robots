@@ -137,6 +137,9 @@ class Pi05IntentAR(Pi0):
         message = self.intent_projection(hidden[:, -self.message_tokens :]) if self.communicate else None
         return message, cache, mask
 
+    def _action_skills(self, obs):
+        return None
+
     def _velocity(self, obs, noisy, time, cache, prefix_mask):
         """Read the same prefix KV during training and every inference flow step."""
         suffix, suffix_mask, suffix_ar, cond = self.embed_suffix(obs, noisy, time)
@@ -151,6 +154,7 @@ class Pi05IntentAR(Pi0):
             positions=positions,
             kv_cache=cache,
             adarms_cond=[None, cond],
+            skill_mixtures=self._action_skills(obs),
         )
         return self.action_out_proj(output[:, -self.action_horizon :])
 

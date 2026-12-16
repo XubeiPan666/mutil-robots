@@ -6,9 +6,11 @@ import jax
 import jax.numpy as jnp
 
 from openpi.models import model
+from openpi.models import skill_lora
 from openpi.models.pi0_config import Pi0Config
 from openpi.shared import array_typing as at
 from openpi.models.pi05_intent_ar import Pi05IntentAR, Pi05IntentARConfig
+from openpi.policies.robofactory_policy import SKILLS
 
 VIEWS = ("base_0_rgb", "left_wrist_0_rgb")
 
@@ -58,3 +60,44 @@ class RoboFactoryR1(Pi05IntentAR):
             raise ValueError("Invalid single-arm noise shape or flow integration length")
         _, cache, mask = self._condition(obs, None)
         return self._sample_arm(obs, noise, cache, mask, num_steps)
+
+
+@dataclasses.dataclass(frozen=True)
+class RoboFactorySkillR1Config(RoboFactoryR1Config):
+    """Same R1 prefix, flow target and sampling. Only the action expert adapters differ."""
+
+    paligemma_variant: str = "gemma_2b_lora"
+    action_expert_variant: str = "gemma_300m_lora"
+    skill_lora_rank: int = 4
+    skill_lora_alpha: float = 16.0
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.skill_lora_rank < 1 or self.skill_lora_alpha <= 0:
+            raise ValueError("Skill LoRA rank and alpha must be positive")
+        if self.action_expert_variant not in ("gemma_300m_lora", "dummy"):
+            raise ValueError("Use the LoRA expert variant to freeze its base weights")
+
+    def create(self, rng):
+        return RoboFactorySkillR1(self, rngs=nnx.Rngs(rng))
+
+    def inputs_spec(self, *, batch_size=1):
+        obs, actions = super().inputs_spec(batch_size=batch_size)
+        with at.disable_typechecking():
+            obs = dataclasses.replace(obs, skill_labels=jax.ShapeDtypeStruct((batch_size, 1), jnp.int32))
+        return obs, actions
+
+
+class RoboFactorySkillR1(RoboFactoryR1):
+    @staticmethod
+    def _action_expert_config(config):
+        base = RoboFactoryR1._action_expert_config(config)
+        bank = skill_lora.SkillLoRAConfig(
+            num_skills=len(SKILLS), rank=config.skill_lora_rank, alpha=config.skill_lora_alpha, per_example=True
+        )
+        return dataclasses.replace(base, lora_configs={}, skill_lora_configs={"attn": bank, "ffn": bank})
+
+    def _action_skills(self, obs):
+        if obs.skill_labels is None or obs.skill_labels.shape != (obs.state.shape[0], 1):
+            raise ValueError("Expected one atomic skill ID per R1 sample")
+        return [None, jax.nn.one_hot(obs.skill_labels, len(SKILLS))]

@@ -20,6 +20,10 @@ for gpu in "${policies[@]}"; do
 done
 mkdir "$output"
 checkpoint=${R1_CHECKPOINT:-$ws/checkpoints/pi05_robofactory_r1_atomic_v2/R1-RoboFactory-11Tasks-A6000/29999}
+export PROJECT_WS="$ws"
+if [[ "$checkpoint" == */pi05_robofactory_r1_skill_lora_atomic_v3/* ]]; then
+    export RF_R1_CONFIG=pi05_robofactory_r1_skill_lora_atomic_v3
+fi
 git -C "$repo" rev-parse HEAD > "$output/commit"
 pids=()
 ports=()

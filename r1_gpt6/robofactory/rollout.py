@@ -16,6 +16,7 @@ from ..upstream.transport import StdioAppServer
 from .generate import PROMPT, schema, validate
 from .tasks import TASKS
 from .phases import CONTROLLERS
+from .serve_r1 import CONFIG as R1_CONFIG
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
 RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
@@ -208,10 +209,10 @@ def main():
                 pci=pci, uuid=os.environ["CUDA_VISIBLE_DEVICES"])
     if args.r1_port is not None:
         if hybrid:
-            meta.update(policy="pi05_robofactory_r1_atomic_v2", controller=args.r1_controller,
+            meta.update(policy=R1_CONFIG, controller=args.r1_controller,
                         release_policy="matched50", reviewer_backend="codex")
         else:
-            meta.update(model="pi05_robofactory_r1_atomic_v2", effort=None, controller=args.r1_controller)
+            meta.update(model=R1_CONFIG, effort=None, controller=args.r1_controller)
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera):

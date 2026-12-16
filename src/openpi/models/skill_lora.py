@@ -23,6 +23,8 @@ class SkillLoRAConfig:
     rslora: bool = False
     axes: tuple[int, int] = (-2, -1)
     label: str = "L"
+    # R1 has one known skill per example. The original composer mixes per token.
+    per_example: bool = False
 
     @property
     def scaling_value(self) -> float:
@@ -79,6 +81,14 @@ def _make_lora_eqns(eqn: str, axes: tuple[int, int], label: str) -> tuple[str, s
     return eqn_a, eqn_b
 
 
+def _select_banks(mixture, w_a, w_b, dtype):
+    """Gather before applying either factor. Never materialize [B,T,K,hidden]."""
+    if mixture.shape[1:] != (1, w_a.shape[0]):
+        raise ValueError("Per-example routing expects one skill per sample")
+    ids = jnp.argmax(mixture[:, 0, :], axis=-1)
+    return w_a[ids].astype(dtype), w_b[ids].astype(dtype)
+
+
 class SkillBankEinsum(nn.Module):
     """Einsum with K skill-specific LoRA banks, mixed per token via mixture [B, T, K]."""
 
@@ -105,6 +115,12 @@ class SkillBankEinsum(nn.Module):
             if mixture is None:
                 return result
             eqn_a, eqn_b = _make_lora_eqns(eqn, config.axes, config.label)
+            if config.per_example:
+                # Gemma names the batch axis B, including in the 2BSKH KV layout.
+                a, b = _select_banks(mixture, self.w_a_bank, self.w_b_bank, dtype)
+                projected = jnp.einsum(eqn_a.replace(",", ",B"), x, a)
+                delta = jnp.einsum(eqn_b.replace(",", ",B"), projected, b)
+                return result + delta * config.scaling_value
 
             def one_skill(w_a, w_b):
                 lora_a = jnp.einsum(eqn_a, x, w_a.astype(dtype))
@@ -162,7 +178,9 @@ class SkillBankFeedForward(nn.Module):
         if lora_banks is None or mixture is None:
             return base
         w_a_bank, w_b_bank = lora_banks
-        k = w_a_bank.shape[0]
+        if self.skill_lora_config.per_example:
+            a, b = _select_banks(mixture, w_a_bank, w_b_bank, dtype)
+            return base + ((x @ a) @ b) * self.skill_lora_config.scaling_value
         # x: [B, T, in], w_a_bank: [K, in, rank]
         # For gating: w_a_bank [K, 2, features, rank]
         if w_a_bank.ndim == 4:
@@ -194,6 +212,9 @@ class SkillBankFeedForward(nn.Module):
         w_a_bank, w_b_bank = lora_banks
         w_a = w_a_bank[:, gate_idx]  # [K, F, R]
         w_b = w_b_bank[:, gate_idx]  # [K, R, H]
+        if self.skill_lora_config.per_example:
+            a, b = _select_banks(mixture, w_a, w_b, dtype)
+            return base + ((x @ a) @ b) * self.skill_lora_config.scaling_value
         lora_a = jnp.einsum("btf,kfr->btkr", x, w_a.astype(dtype))
         lora_out = jnp.einsum("btkr,krh->btkh", lora_a, w_b.astype(dtype))
         delta = jnp.einsum("btk,btkh->bth", mixture, lora_out)

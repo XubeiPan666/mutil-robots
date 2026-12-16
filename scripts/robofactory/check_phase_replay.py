@@ -8,6 +8,7 @@ import h5py
 import numpy as np
 
 from r1_gpt6.robofactory.phases import CONTROLLERS, PLAN
+from r1_gpt6.robofactory.serve_r1 import CONFIG, SKILL_V3
 
 
 def replay(ep, row, mode="legacy"):
@@ -31,7 +32,8 @@ def main():
     ws = Path(os.environ["PROJECT_WS"])
     failures = 0
     for task, phases in PLAN.items():
-        source = ws / "datasets/robofactory_r1_instructions_atomic_v2" / f"{task}.jsonl"
+        version = "v3" if CONFIG == SKILL_V3 else "v2"
+        source = ws / f"datasets/robofactory_r1_instructions_atomic_{version}" / f"{task}.jsonl"
         rows = [json.loads(line) for line in source.read_text().splitlines()]
         passed = 0
         errors = []

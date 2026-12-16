@@ -22,6 +22,7 @@ from openpi.models.pi0_multi_agent_attn import Pi0MultiAgentAttnConfig
 from openpi.models.pi0_skill_lora_composer import Pi0SkillLoRAComposerConfig
 from openpi.models.pi05_intent_ar import Pi05IntentARConfig
 from openpi.models.robofactory_r1 import RoboFactoryR1Config
+from openpi.models.robofactory_r1 import RoboFactorySkillR1Config
 from openpi.training.weight_loaders import MultiAgentAttnWeightLoader
 from openpi.training.weight_loaders import Pi0SkillLoRAComposerWeightLoader
 import openpi.models.tokenizer as _tokenizer
@@ -706,7 +707,7 @@ class RoboFactoryDataConfig(DataConfig):
 @dataclasses.dataclass(frozen=True)
 class RoboFactoryR1Data(DataConfigFactory):
     def create(self, assets_dirs, model_config):
-        from openpi.policies.robofactory_policy import SingleArmOutputs
+        from openpi.policies.robofactory_policy import RouteAtomicSkill, SingleArmOutputs
 
         base = self.create_base_config(assets_dirs, model_config)
         joints = _transforms.make_bool_mask(7, -1)
@@ -717,6 +718,7 @@ class RoboFactoryR1Data(DataConfigFactory):
                 outputs=[_transforms.AbsoluteActions(joints), SingleArmOutputs()],
             ),
             model_transforms=_transforms.Group(inputs=[
+                *([RouteAtomicSkill()] if isinstance(model_config, RoboFactorySkillR1Config) else []),
                 _transforms.ResizeImages(224, 224),
                 _transforms.PadStatesAndActions(model_config.action_dim),
                 _transforms.TokenizePrompt(_tokenizer.PaligemmaTokenizer(model_config.max_token_len),
@@ -4059,6 +4061,22 @@ _CONFIGS = [
         ),
         num_train_steps=30000, batch_size=32, log_interval=50, save_interval=5000,
         keep_period=5000, num_workers=1, fsdp_devices=4, ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_robofactory_r1_skill_lora_atomic_v3",
+        model=RoboFactorySkillR1Config(action_horizon=50, max_token_len=200),
+        data=RoboFactoryR1Data(
+            repo_id="robofactory-original/data",
+            base_config=RoboFactoryDataConfig(atomic_annotations="datasets/robofactory_r1_instructions_atomic_v3"),
+            assets=AssetsConfig(asset_id="robofactory_atomic_v2_h50"),
+        ),
+        weight_loader=weight_loaders.Pi05IntentARWeightLoader(_paths.pretrained_params("pi05")),
+        freeze_filter=RoboFactorySkillR1Config().get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1000, peak_lr=5e-5, decay_steps=200000, decay_lr=5e-5,
+        ),
+        seed=42, num_train_steps=30000, batch_size=32, log_interval=50, save_interval=5000,
+        keep_period=5000, num_workers=1, fsdp_devices=1, ema_decay=None,
     ),
     # R2: communication with a fixed agent order.
     TrainConfig(

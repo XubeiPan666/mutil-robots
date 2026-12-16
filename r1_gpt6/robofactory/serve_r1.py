@@ -1,11 +1,16 @@
 """Local-only single-arm R1 inference in the OpenPI environment."""
 import argparse
 import io
+import os
 from pathlib import Path
 
 import numpy as np
 
-CONFIG = "pi05_robofactory_r1_atomic_v2"
+V2 = "pi05_robofactory_r1_atomic_v2"
+SKILL_V3 = "pi05_robofactory_r1_skill_lora_atomic_v3"
+CONFIG = os.environ.get("RF_R1_CONFIG", V2)
+if CONFIG not in (V2, SKILL_V3):
+    raise ValueError(f"Unsupported RoboFactory R1 config: {CONFIG}")
 
 
 def predict(policy, states, cameras, prompts, seed, decision):
@@ -40,6 +45,8 @@ def main():
     parser.add_argument("port_file", type=Path)
     args = parser.parse_args()
     checkpoint = args.checkpoint.resolve(strict=True)
+    if checkpoint.parent.parent.name in (V2, SKILL_V3) and checkpoint.parent.parent.name != CONFIG:
+        parser.error("RF_R1_CONFIG does not match the checkpoint")
     policy = create_trained_policy(get_config(CONFIG), checkpoint)
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 2000000
