@@ -20,6 +20,7 @@ from .serve_r1 import CONFIG as R1_CONFIG
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
 RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
+HYBRIDS = ("plan_correct", "adaptive")
 
 
 def add_gpt_options(parser):
@@ -35,8 +36,8 @@ def check_gpt_options(parser, args):
     if args.r1_port is not None:
         if args.wrist_camera:
             parser.error("The original hand camera is for pure GPT only")
-        if args.r1_controller != "plan_correct" and (args.acg_wrist or args.max_sim_steps is not None):
-            parser.error("Use plan_correct or pure GPT for ACG wrist views and custom time limits")
+        if args.r1_controller not in HYBRIDS and (args.acg_wrist or args.max_sim_steps is not None):
+            parser.error("Use a GPT controller for ACG wrist views and custom time limits")
 
 
 def episode_limit(env, task, requested):
@@ -218,14 +219,15 @@ def main():
     add_gpt_options(parser)
     parser.add_argument("--r1-port", type=int, help="R1 inference service on localhost")
     parser.add_argument("--r1-prefix", type=int)
-    parser.add_argument("--r1-controller", choices=[*CONTROLLERS, "plan_correct"], default="legacy")
+    parser.add_argument("--r1-controller", choices=[*CONTROLLERS, *HYBRIDS], default="legacy")
     args = parser.parse_args()
     check_gpt_options(parser, args)
-    hybrid = args.r1_controller == "plan_correct"
+    hybrid = args.r1_controller in HYBRIDS
+    dynamic = args.r1_controller == "adaptive"
     if args.r1_prefix is None:
         args.r1_prefix = 50 if hybrid else 10
     if hybrid and (args.r1_prefix != 50 or args.smoke):
-        parser.error("plan_correct uses live GPT and matched50")
+        parser.error("Hybrid review requires live GPT and 50 R1 candidates")
     if args.r1_port is None and args.r1_controller != "legacy":
         parser.error("--r1-controller requires --r1-port")
     if args.r1_port is not None and (not 1 <= args.r1_port <= 65535 or not 1 <= args.r1_prefix <= 50
@@ -245,13 +247,20 @@ def main():
     if args.r1_port is not None:
         if hybrid:
             meta.update(policy=R1_CONFIG, controller=args.r1_controller,
-                        release_policy="matched50", reviewer_backend="codex")
+                        release_policy="adaptive" if dynamic else "matched50", reviewer_backend="codex")
         else:
             meta.update(model=R1_CONFIG, effort=None, controller=args.r1_controller)
     if args.max_sim_steps is not None:
         meta["max_sim_steps"] = args.max_sim_steps
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
+    if dynamic:
+        # RoboFactory scene builders also use NumPy's process-global RNG.
+        import random
+        import torch
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
     with sensor_variant(args.task + "-rf", sensor_size(args.resolution), args.wrist_camera, acg=args.acg_wrist):
         env = gym.make(args.task + "-rf", config=os.path.abspath(f"robofactory/configs/table/{config}.yaml"),
                        max_episode_steps=args.max_sim_steps,
@@ -262,7 +271,10 @@ def main():
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
         if hybrid:
-            from .hybrid import INSTRUCTIONS
+            if dynamic:
+                from .adaptive import INSTRUCTIONS
+            else:
+                from .hybrid import INSTRUCTIONS
             instructions = INSTRUCTIONS + WRIST_PROMPT if args.acg_wrist else INSTRUCTIONS
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         elif args.r1_port is None and not args.smoke:

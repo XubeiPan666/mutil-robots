@@ -1,4 +1,4 @@
-"""One isolated process per episode, one worker per selected 3090."""
+"""One isolated process per episode with configurable workers per simulator GPU."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -12,7 +12,7 @@ import time
 
 from .tasks import TASKS
 from .phases import CONTROLLERS
-from .rollout import RESOLUTIONS, add_gpt_options, check_gpt_options
+from .rollout import HYBRIDS, RESOLUTIONS, add_gpt_options, check_gpt_options
 
 
 def main():
@@ -27,16 +27,19 @@ def main():
     p.add_argument("--gpus", nargs="+", required=True)
     p.add_argument("--r1-port", type=int, action="append", help="Repeat to distribute workers across local services")
     p.add_argument("--r1-prefix", type=int)
-    p.add_argument("--r1-controller", choices=[*CONTROLLERS, "plan_correct"], default="legacy")
+    p.add_argument("--r1-controller", choices=[*CONTROLLERS, *HYBRIDS], default="legacy")
+    p.add_argument("--workers-per-gpu", type=int, default=1)
     args = p.parse_args()
     check_gpt_options(p, args)
-    hybrid = args.r1_controller == "plan_correct"
+    hybrid = args.r1_controller in HYBRIDS
+    if args.workers_per_gpu < 1:
+        p.error("Workers per GPU must be positive")
     if args.episodes < 1 or args.retries < 0:
         p.error("Invalid episodes or retries")
     if args.r1_prefix is None:
         args.r1_prefix = 50 if hybrid else 10
     if hybrid and (args.smoke or args.r1_prefix != 50):
-        p.error("plan_correct requires matched50 and live GPT")
+        p.error("Hybrid review requires live GPT and 50 R1 candidates")
     if args.r1_port is None and args.r1_controller != "legacy":
         p.error("--r1-controller requires --r1-port")
     if args.r1_port is not None:
@@ -44,7 +47,7 @@ def main():
             p.error("Use the training cameras and a valid local R1 port")
         if not 1 <= args.r1_prefix <= 50 or len(args.r1_port) > len(args.gpus):
             p.error("Use prefix 1..50 and at least one simulator per service")
-        args.root = args.root / {"legacy": "r1", "acg": "r1_acg", "plan_correct": "plan_correct"}[args.r1_controller]
+        args.root = args.root / (args.r1_controller if hybrid else {"legacy": "r1", "acg": "r1_acg"}[args.r1_controller])
     if len(set(args.gpus)) != len(args.gpus):
         p.error("Duplicate devices")
     sizes = args.resolutions or [RESOLUTIONS[0]]
@@ -111,8 +114,9 @@ def main():
                     stop.write_text(f"Check Codex limits or login for {task} {seed}")
                     return
 
-    with ThreadPoolExecutor(len(args.gpus)) as pool:
-        list(pool.map(worker, args.gpus))
+    workers = args.gpus * args.workers_per_gpu
+    with ThreadPoolExecutor(len(workers)) as pool:
+        list(pool.map(worker, workers))
     metrics = [json.loads(f.read_text()) for root in roots.values()
                for seed in seeds for f in (root / str(seed)).glob("*/attempt-*/episode/metrics.json")]
     print("complete", len(metrics), "success", sum(m["success"] for m in metrics))

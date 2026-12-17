@@ -1,5 +1,31 @@
 # RoboFactory GPT planning and R1 review
 
+## Adaptive review
+
+Set `R1_CONTROLLER=adaptive` to retain PLAN and the 50-point R1 preview while
+letting REVIEW choose 1–50 shared control ticks within the remaining budget.
+Each arm may follow R1, edit its prefix, track one EEF target, or generate
+a timed sequence of absolute TCP targets with independent gripper commands.
+Generated targets use the same bounded joint update as EEF, one per tick.
+Each inclusive `until_step` ends a target interval. The last equals `steps`.
+The execution log records per-arm modes, requested and actual ticks.
+This variant supplies task-specific guidance based on the public demonstration
+scripts and seeds Python, NumPy and Torch before scene construction.
+
+```bash
+export R1_CONTROLLER=adaptive SEED=1000 EPISODES=5 RF_ACG_WRIST=1 RF_MAX_SIM_STEPS=4000
+export RF_WORKERS_PER_GPU=1 RF_RESULTS="$PROJECT_WS/eval_runs/rf_adaptive"
+mkdir -p "$RF_RESULTS"
+bash scripts/robofactory/eval_r1.sh "$RF_RESULTS/session_$(date +%s)" "$POLICY_UUIDS" "${SIM_UUIDS[@]}"
+variant="$RF_RESULTS/adaptive/acg_wrist/steps_4000"
+python3 -m r1_gpt6.robofactory.report "$variant/320x240/live" --live-root --episodes 5 --seed 1000
+```
+
+Create `$variant/stop` to stop scheduling new episodes. Multiple simulator
+workers can share a GPU by setting RF_WORKERS_PER_GPU above one.
+
+## Fixed 50-step review
+
 Run the 11 original RoboFactory tasks with the atomic_v2 R1 checkpoint. The public goal,
 fixed training views (320x240), robot measurements, last execution and per-arm instruction
 vocabulary go to the planner. The vocabulary is drawn from atomic_plan.json without its

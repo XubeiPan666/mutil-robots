@@ -9,6 +9,7 @@ from ..controller import apply_decision, write_json
 from ..kinematics import RobotArm, pose
 from ..reviewer import decision_schema, png, review_prompt
 from ..upstream.gate_assessment import GATE_INSTRUCTION
+from . import adaptive
 from .phases import PLAN
 from .tasks import TASKS
 
@@ -42,7 +43,9 @@ def plan_schema(options, request_id):
 
 
 class Hybrid:
-    def __init__(self, task, reviewer, names, solver, agents, dt, limit):
+    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False):
+        self.dynamic = dynamic
+        self.technique = adaptive.SKILLS[task] if dynamic else None
         self.reviewer = reviewer
         self.names = names
         self.solver = solver
@@ -85,6 +88,8 @@ class Hybrid:
             current_eef={k: pose(a.measured) for k, a in zip(self.names, self.arms)},
             previous_gripper_command=dict(zip(self.names, self.last_grip)),
         )
+        if self.dynamic:
+            self.state["skill_guidance"] = self.technique
         rid = uuid.uuid4().hex
         req = dict(self.state, request_id=rid, operation="PLAN", choices=self.options)
         write_json(folder / "plan_request.json", req)
@@ -101,14 +106,23 @@ class Hybrid:
                    release_policy="matched50", prefix_cap=cap, remaining_waypoints=self.state["remaining_sim_steps"],
                    student_eef_trajectory={k: a.preview(chunk[:, i, :]) for i, (k, a) in
                                            enumerate(zip(self.names, self.arms))})
+        if self.dynamic:
+            req.update(operation="REVIEW", release_policy="adaptive")
+            prompt = json.dumps(req, allow_nan=False)
+            schema = adaptive.schema(req)
+        else:
+            prompt = review_prompt(req)
+            schema = decision_schema(req, arm_names=self.names)
         write_json(self.folder / "request.json", req)
-        prompt, images = review_prompt(req), self.images
-        schema = decision_schema(req, arm_names=self.names)
+        images = self.images
         for attempt in range(3):
             reply = self.ask(prompt, images, schema)
             try:
-                selected, _, corrections = apply_decision(
-                    req, reply, chunk.reshape(50, -1), self.arms, arm_names=self.names)
+                if self.dynamic:
+                    selected, corrections = adaptive.select(req, reply, chunk, self.arms)
+                else:
+                    selected, _, corrections = apply_decision(
+                        req, reply, chunk.reshape(50, -1), self.arms, arm_names=self.names)
                 break
             except (ValueError, KeyError, TypeError) as exc:
                 write_json(self.folder / f"invalid_{attempt}.json", dict(error=str(exc), response=reply))
@@ -121,8 +135,8 @@ class Hybrid:
         self.previous = dict(instructions=self.prompts, current_state=req["current_state"],
                              current_eef=req["current_eef"], review=reply)
         self.corrections = corrections
-        self.changed += int(reply["mode"] != "student")
-        return selected.reshape(cap, len(self.names), 8)
+        self.changed += int(bool(corrections) if self.dynamic else reply["mode"] != "student")
+        return selected.reshape(reply["steps"], len(self.names), 8)
 
     def resolve(self, target, index, state):
         for i, (arm, goals) in self.corrections.items():
@@ -130,6 +144,10 @@ class Hybrid:
                 target[i, :7] = arm.bounded_step(goals[index], state[i, :7])
 
     def record(self, actions, record):
+        if self.dynamic:
+            review = self.previous["review"]
+            record.update(requested_steps=review["steps"], executed_steps=len(actions),
+                          modes={k: v["mode"] for k, v in review["arms"].items()})
         self.last_grip = record["issued_grippers"][-1]
         self.previous["execution"] = record
         np.save(self.folder / "selected.npy", np.stack(actions))

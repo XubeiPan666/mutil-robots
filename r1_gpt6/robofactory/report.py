@@ -38,10 +38,11 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--episodes", type=int)
+    parser.add_argument("--live-root", action="store_true", help="Read seed directories directly below root")
     parser.add_argument("--seed", type=int, default=1000)
     args = parser.parse_args()
     if args.episodes:
-        return report_hybrid(args.root / "plan_correct/live", args.seed, args.episodes)
+        return report_hybrid(args.root if args.live_root else args.root / "plan_correct/live", args.seed, args.episodes)
     results = scored(args.root)
     for task in TASKS:
         if task not in results:

@@ -39,14 +39,15 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             raise ValueError("Expected fixed and ACG wrist views at 320x240")
     state = proprio(obs, names)
     hybrid = None
-    if args.r1_controller == "plan_correct":
+    if args.r1_controller in ("plan_correct", "adaptive"):
         from robofactory.planner.motionplanner import PandaArmMotionPlanningSolver
         from .hybrid import Hybrid
 
         agents = env.unwrapped.agent.agents if n > 1 else [env.unwrapped.agent]
         solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                               base_pose=[a.robot.pose for a in agents])
-        hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit)
+        hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
+                        dynamic=args.r1_controller == "adaptive")
     else:
         controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
@@ -107,7 +108,8 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
                 print(f"step {steps}: {transition} -> phase {controller.index+1}", flush=True)
     if hybrid:
         return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
-                    decisions=calls, r1_predictions=calls*n, checkpoint=result["checkpoint"], prefix=50,
+                    decisions=calls, r1_predictions=calls*n, checkpoint=result["checkpoint"],
+                    prefix=None if hybrid.dynamic else 50,
                     **hybrid.metrics(calls))
     return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
                 calls=0, retries=0, wait_s=0., tokens=None, decisions=calls, r1_predictions=calls*n,

@@ -64,10 +64,10 @@ mkdir -p "$results"
 if [[ -n "${R1_PREFIX:-}" ]]; then args+=(--r1-prefix "$R1_PREFIX"); fi
 if [[ "${RF_ACG_WRIST:-0}" = 1 ]]; then args+=(--acg-wrist); fi
 if [[ -n "${RF_MAX_SIM_STEPS:-}" ]]; then args+=(--max-sim-steps "$RF_MAX_SIM_STEPS"); fi
-if [[ "${R1_CONTROLLER:-legacy}" = plan_correct ]]; then
+if [[ "${R1_CONTROLLER:-legacy}" = plan_correct || "${R1_CONTROLLER:-legacy}" = adaptive ]]; then
     unset OPENAI_API_KEY xb_OPENAI_API_KEY
     export PATH="$ws/tools/bin:$PATH" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 fi
 flock -n "$results/batch.lock" python -u -m r1_gpt6.robofactory.batch "$results" --seed "${SEED:-1000}" \
     --episodes "${EPISODES:-1}" --retries "${RF_RETRIES:-0}" "${args[@]}" \
-    --r1-controller "${R1_CONTROLLER:-legacy}" --gpus "$@"
+    --workers-per-gpu "${RF_WORKERS_PER_GPU:-1}" --r1-controller "${R1_CONTROLLER:-legacy}" --gpus "$@"
