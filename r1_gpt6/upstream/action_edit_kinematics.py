@@ -17,7 +17,7 @@ def pose(t):
     return dict(position=t[:3, 3].tolist(), quaternion_wxyz=q[[3, 0, 1, 2]].tolist())
 
 
-def edited_targets(trajectory, steps, edit, *, cap=15):
+def edited_targets(trajectory, steps, edit, *, cap=50):
     """Smooth root-frame offset relative to the selected student prefix.
 
     Gripper overrides apply explicitly from the first step. Closure after an
@@ -30,8 +30,6 @@ def edited_targets(trajectory, steps, edit, *, cap=15):
     dp, dr = np.asarray(edit['delta_position'], float), np.asarray(edit['delta_rotation_vector'], float)
     if dp.shape != (3,) or dr.shape != (3,) or not np.isfinite([dp, dr]).all():
         raise ValueError('Finite 3D edit vectors required')
-    if np.linalg.norm(dp) > .05 + 1e-10 or np.linalg.norm(dr) > .35 + 1e-10:
-        raise ValueError('Edit exceeds 5 cm or 0.35 rad short-correction limit')
     if edit['gripper'] not in ('keep', 'open', 'closed'):
         raise ValueError('Unknown gripper override')
     targets = []

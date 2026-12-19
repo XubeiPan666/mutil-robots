@@ -24,8 +24,8 @@ this decision. A new PLAN follows execution. Apply the following rules only on R
 """ + GATE_INSTRUCTION + """
 Use student with all arms follow, or edit/eef with at least one hold or correct.
 hold freezes measured joints and keeps the last gripper command. For correct use
-world-frame offsets (edit) or a nearby absolute TCP (eef). The Euclidean limit
-is 0.05 m and the rotation limit is 0.35 rad. Unused fields take zero offsets,
+world-frame offsets (edit) or an absolute TCP target (eef). The review protocol
+does not impose a fixed correction magnitude. Unused fields take zero offsets,
 keep and identity quaternion. Always return nonempty reasons and evidence.
 """
 

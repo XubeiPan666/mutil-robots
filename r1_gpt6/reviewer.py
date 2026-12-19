@@ -31,8 +31,8 @@ Each waypoint can require several environment control steps. Compare previous_ i
 (before the preceding action) with current_ images (after it).
 For student use follow/follow. For edit/eef label each arm follow, hold or
 correct. Hold freezes its measured joints and keeps its gripper command.
-For corrected arms use world-frame offsets (edit) or a nearby absolute TCP
-target (eef); max 0.05 m, 0.35 rad. Return valid JSON only. Use zero offsets,
+For corrected arms use world-frame offsets (edit) or an absolute TCP target (eef).
+The correction magnitude is not clipped by the review protocol. Return valid JSON only. Use zero offsets,
 keep and a unit quaternion for unused fields. If the schema includes next_phase,
 select it for the next proposal only. Outside schedule mode copy current_phase. In observe
 mode report the decision you would make, without controlling execution.
@@ -81,7 +81,7 @@ def review_prompt(request):
                 "the remaining waypoints follow the original R1 joint and gripper targets. "
                 "Consider how the trajectory rejoins the original targets.\n"
                 + json.dumps(visible, allow_nan=False))
-    return (f"Choose steps this turn: student 1..{cap}, edit/eef 1..{min(5, cap)}.\n"
+    return (f"Choose steps this turn: student/edit/eef 1..{cap}.\n"
             + json.dumps(visible, allow_nan=False))
 
 

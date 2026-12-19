@@ -42,7 +42,7 @@ def validate_response(response, request, *, cap=None):
         return
     n = response.get('steps')
     if cap is None:
-        cap = 15 if mode == 'student' else 5
+        cap = 50
     if type(n) is not int or not 1 <= n <= cap:
         raise ValueError(f'Expected 1..{cap} execution steps')
     if mode == 'edit':
@@ -54,9 +54,5 @@ def validate_response(response, request, *, cap=None):
             raise ValueError('Finite EEF position/quaternion required')
         if abs(np.linalg.norm(q)-1) > 1e-4 or type(target['gripper_closed']) is not bool:
             raise ValueError('Unit quaternion and explicit boolean gripper required')
-        if np.linalg.norm(p-np.asarray(request['current_eef']['position'])) > .05+1e-9:
-            raise ValueError('Recovery EEF target exceeds 5 cm')
         old = request['current_eef']['quaternion_wxyz']
         delta = Rotation.from_quat(q[[1, 2, 3, 0]]) * Rotation.from_quat(np.asarray(old)[[1, 2, 3, 0]]).inv()
-        if delta.magnitude() > .35+1e-9:
-            raise ValueError('Recovery EEF target exceeds 0.35 rad')

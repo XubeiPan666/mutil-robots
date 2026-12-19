@@ -172,13 +172,13 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
             saved = np.load(path / "selected.npy")
             np.testing.assert_array_equal(saved, selected[:1] if control.corrections else selected)
     if stage == "correct":
-        for mutation in (dict(request_id="stale"), dict(next_phase=2), dict(steps=6)):
+        for mutation in (dict(request_id="stale"), dict(next_phase=2), dict(steps=51)):
             with pytest.raises(ValueError):
                 apply_decision(review.req, {**review.reply, **mutation}, actions, [FakeArm(), FakeArm()])
         bad = deepcopy(review.reply)
         bad["edit"]["left"]["delta_position"] = [0.06, 0, 0]
-        with pytest.raises(ValueError, match="5 cm"):
-            apply_decision(review.req, bad, actions, [FakeArm(), FakeArm()])
+        selected, _, _ = apply_decision(review.req, bad, actions, [FakeArm(), FakeArm()])
+        assert selected.shape == (2, 16)
         bad = deepcopy(review.reply)
         bad["assessment"]["intent_status"] = "aligned"
         with pytest.raises(ValueError, match="Takeover"):
@@ -186,8 +186,8 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
 
 
 @pytest.mark.parametrize("mode,n,budget,valid", [
-    ("student", 15, 100, True), ("edit", 5, 100, True), ("eef", 5, 100, True),
-    ("edit", 6, 100, False), ("student", 16, 100, False), ("student", 3, 2, False),
+    ("student", 50, 100, True), ("edit", 50, 100, True), ("eef", 50, 100, True),
+    ("edit", 51, 100, False), ("student", 51, 100, False), ("student", 3, 2, False),
     ("student", 2, 2, True),
 ])
 def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode, n, budget, valid):
@@ -202,8 +202,8 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
         content = json["input"][0]["content"]
         limits_text, encoded = content[0]["text"].split("\n", 1)
         req = codec.loads(encoded)
-        cap = min(15, budget)
-        assert f"student 1..{cap}" in limits_text
+        cap = min(50, budget)
+        assert f"student/edit/eef 1..{cap}" in limits_text
         assert json["text"]["format"]["schema"]["properties"]["steps"]["maximum"] == cap
         assert req["remaining_sim_steps"] == 3990 and req["sim_time_s"] == 0.5
         assert req["instructions"] == {"left": "Pick.", "right": "Wait."}
@@ -232,7 +232,7 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
         else:
             np.testing.assert_allclose(selected[:, 0], np.linspace(0.02/n, 0.02, n))
     else:
-        limit = min(15 if mode == "student" else 5, budget)
+        limit = min(50, budget)
         with pytest.raises(ValueError, match=f"mode={mode} steps={n} effective_limit={limit}"):
             select()
     api.close()

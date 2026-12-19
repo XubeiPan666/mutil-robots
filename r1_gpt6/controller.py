@@ -38,7 +38,9 @@ def apply_decision(req, decision, candidate, arms, *, arm_names=ARMS):
     if mode not in ("student", "edit", "eef") or set(behaviors) != set(arm_names):
         raise ValueError("Invalid paired action decision")
     matched = req.get("release_policy") == "matched50"
-    limit = 50 if matched else (15 if mode == "student" else 5)
+    # ACG now gives every review the complete 50-point R1 proposal. GPT may
+    # choose any execution prefix up to the remaining proposal length.
+    limit = 50
     cap = min(limit, len(candidate), req["remaining_waypoints"])
     if type(n) is not int or not 1 <= n <= cap:
         raise ValueError(f"Invalid review mode={mode} steps={n!r} effective_limit={cap}")
@@ -49,8 +51,18 @@ def apply_decision(req, decision, candidate, arms, *, arm_names=ARMS):
         raise ValueError("Expected zero corrected steps for student or 1..steps for edit/eef")
     if any(b not in ("follow", "hold", "correct") for b in behaviors.values()):
         raise ValueError("Unknown arm behavior")
-    if (mode == "student") != all(b == "follow" for b in behaviors.values()):
-        raise ValueError("Inconsistent mode/arm behavior")
+    # Older GPT replies occasionally combine a global mode with incompatible
+    # per-arm behavior fields. Normalize the global mode to the arm behavior
+    # instead of discarding the whole episode or silently ignoring an edit.
+    all_follow = all(b == "follow" for b in behaviors.values())
+    if mode == "student" and not all_follow:
+        mode = "edit"
+        decision = {**decision, "mode": mode}
+        corrected = n
+    elif mode in ("edit", "eef") and all_follow:
+        mode = "student"
+        decision = {**decision, "mode": mode}
+        corrected = 0
     validate_assessment(decision, req)
     output = candidate[:n].copy()
     corrections = {}
@@ -66,7 +78,7 @@ def apply_decision(req, decision, candidate, arms, *, arm_names=ARMS):
         local["steps"] = corrected if behavior == "correct" else n
         validate_response(
             local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path},
-            cap=cap if matched else None,
+            cap=cap,
         )
         if stage == "observe" or behavior == "follow":
             continue
@@ -224,7 +236,7 @@ class Coordinator:
         if self.stage != "plan_correct":
             folder.mkdir()
         arms = [self.arm_factory(planner.planner[i], planner.env_agent[i]) for i in range(2)]
-        h = min(15, remaining, len(candidate))
+        h = min(50, remaining, len(candidate))
         left, right = example["task"].split("|", 1)
         request = dict(
             request_id=uuid.uuid4().hex,
@@ -238,7 +250,7 @@ class Coordinator:
             prompt=example["task"],
             prefix_cap=h,
             remaining_waypoints=remaining,
-            step_limits={"student": h, "edit": min(5, h), "eef": min(5, h)},
+            step_limits={"student": h, "edit": h, "eef": h},
             arm_ids={"left": "panda-0", "right": "panda-1"},
             instructions={"left": left.strip(), "right": right.strip()},
             sim_step=sim_step,

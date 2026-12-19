@@ -49,8 +49,8 @@ for all arms. Choose long prefixes for clear free motion, short ones to verify g
 releases, obstacles or handoffs. Respect existing progress. Report visible reasons.
 Choose independently for each arm:
 student: execute the R1 prefix unchanged. Prefer this when aligned.
-edit: ramp a world offset up to 0.05 m and 0.35 rad over correct_steps, optionally
-override gripper immediately. eef: track one absolute pose within the same limits
+edit: ramp any finite world offset and rotation over correct_steps, optionally
+override gripper immediately. eef: track any finite absolute pose
 from the current TCP with a fixed gripper for correct_steps. For either, correct_steps
 is 1..steps and any suffix rejoins R1. Check for discontinuities.
 generate: replace this arm's entire prefix with your own ordered TCP sequence.
@@ -60,8 +60,8 @@ student when viable. Provide 1..steps points. Each tcp is [x,y,z,qw,qx,qy,qz,gri
 in absolute world metres, unit wxyz, -1 closed to +1 open. Each point is tracked
 through its inclusive until_step (strictly increasing from at least 1, last equals
 steps). E.g. 8,12,24 tracks approach for 8 ticks, close for 4, lift for 12.
-Allow settling and maintain grip while lifting. All Cartesian corrections use
-bounded tracking (up to 2 cm, 0.1 rad and 0.05 rad/joint per tick). Reobserve after steps.
+Allow settling and maintain grip while lifting. The robot controller still applies
+its per-tick joint and trajectory limits. Reobserve after steps.
 """
 
 
