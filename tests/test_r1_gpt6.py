@@ -238,27 +238,107 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
     api.close()
 
 
-@pytest.mark.parametrize("mode", ["edit", "eef"])
-def test_release_and_correction_lengths_are_independent(tmp_path, mode):
-    class ExtendedReview:
-        def review(self, req, images):
-            self.req = req
-            self.reply = dict(answer(req), mode=mode, steps=50, correct_steps=21)
-            return self.reply
+@pytest.mark.parametrize("mode", ["student", "edit", "eef"])
+@pytest.mark.parametrize("budget", [50, 3])
+def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget):
+    from r1_gpt6.reviewer import decision_schema, review_prompt
 
-    reviewer = ExtendedReview()
-    control = Coordinator("correct", reviewer, tmp_path, 5, "indomain", 1, FakeArm, release_policy="dynamic15")
-    actions = candidate()
-    planner = SimpleNamespace(planner=[0, 1], env_agent=[0, 1])
-    selected = control.select(planner, scene(), actions, 1, {1: "pick"})
-    assert reviewer.req["step_limits"] == {"student": 15, "edit": 50, "eef": 50}
-    for j in range(50):
-        control.resolve_waypoint(j, [np.zeros(7), np.zeros(7)])
-    assert not np.array_equal(selected[20], actions[20])
-    np.testing.assert_array_equal(selected[21:], actions[21:])
-    for m in (0, 51):
-        with pytest.raises(ValueError, match="corrected steps"):
-            apply_decision(reviewer.req, dict(reviewer.reply, correct_steps=m), actions, [FakeArm(), FakeArm()])
+    corrected = budget - 1
+
+    class MatchedReview:
+        def review(self, request, images):
+            assert request["step_limits"] == dict.fromkeys(("student", "edit", "eef"), budget)
+            fields = decision_schema(request)["properties"]
+            assert fields["steps"]["minimum"] == fields["steps"]["maximum"] == budget
+            assert fields["correct_steps"]["maximum"] == budget
+            prompt = review_prompt(request)
+            assert '"condition":' not in prompt and '"seed":' not in prompt
+            response = answer(request)
+            response.update(mode=mode, steps=budget, correct_steps=0 if mode == "student" else corrected)
+            if mode == "student":
+                response["arm_behavior"] = dict.fromkeys(ARMS, "follow")
+            return response
+
+    coordinator = Coordinator("correct", MatchedReview(), tmp_path, 5, "sync", 1000,
+                              arm_factory=FakeArm, release_policy="matched50")
+    planner = SimpleNamespace(planner=[None, None], env_agent=[None, None])
+    proposal = candidate()
+    selected = coordinator.select(planner, scene(), proposal, 1, {1: {}}, budget)
+    assert len(selected) == budget
+    for i in range(budget):
+        coordinator.resolve_waypoint(i, [np.zeros(7), np.zeros(7)])
+    if mode != "student":
+        assert not np.array_equal(selected[:corrected], proposal[:corrected])
+    suffix = 0 if mode == "student" else corrected
+    np.testing.assert_array_equal(selected[suffix:], proposal[suffix:budget])
+
+
+@pytest.mark.parametrize("stage", ["plan_correct", "plan_only"])
+def test_plan_before_each_r1_call_without_phase_rules(tmp_path, monkeypatch, stage):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"))
+    from r1_gpt6 import execution
+
+    events = []
+    commands = ["Place the bowl in the drawer.", "Pick up the bowl."]
+
+    class GPT:
+        def review_content(self, prompt, images, schema):
+            req = json.loads(prompt)
+            i = req["step_id"]
+            events.append("plan")
+            assert len(images) == (3 if i == 0 else 6)
+            assert not {"seed", "condition", "phases", "current_phase", "student_eef_trajectory"} & req.keys()
+            if i:
+                assert req["previous"]["execution"]["waypoints_started"] == 50
+            return dict(request_id=req["request_id"], left=commands[i], right="Hold the drawer open.", reason="Retry")
+
+        def review(self, req, images):
+            assert stage == "plan_correct"
+            events.append("review")
+            assert "next_phase" not in decision_schema(req)["properties"]
+            assert req["instructions"]["left"] == commands[req["step_id"]]
+            result = answer(req)
+            del result["next_phase"]
+            result.update(steps=50, correct_steps=2)
+            return result
+
+    def infer(example):
+        assert example["task"] == commands[events.count("infer")] + " | Hold the drawer open."
+        events.append("infer")
+        return {"actions": candidate()}
+
+    def forbidden(*args):
+        pytest.fail("Rule scheduler was invoked")
+
+    class Q(np.ndarray):
+        def numpy(self):
+            return np.asarray(self)
+
+    obs = {"agent": {arm: {"qpos": np.zeros((1, 9)).view(Q)} for arm in execution.ARMS}}
+    env = SimpleNamespace(unwrapped=SimpleNamespace(control_freq=20), get_obs=lambda: obs,
+                          step=lambda controls: (obs, 0, False, False, {}), close=lambda: None)
+    planner = SimpleNamespace(planner=[None, None], env_agent=[None, None])
+    monkeypatch.setattr(execution, "sample_progress", lambda *args: None)
+    monkeypatch.setattr(execution, "finalize_episode_metrics", lambda *args, **kwargs: {})
+    monkeypatch.setattr(execution, "waypoint_commands", lambda planner, start, target: target[None, :])
+    controller = Coordinator(stage, GPT(), tmp_path, 5, "indomain", 1000, FakeArm, release_policy="matched50")
+    controller.task = "place_object_bowl_cabinet"
+    args = SimpleNamespace(seed=1000, status="", phase_config=None)
+    metrics = execution.run_episode(args, env, planner, "test", None, controller, None, {}, scene(),
+                                    forbidden, infer, lambda *args: scene(), forbidden, 4000, 52)
+    assert metrics["gpt_plans"] == metrics["r1_predictions"] == 2
+    if stage == "plan_only":
+        assert events == ["plan", "infer"] * 2
+        assert metrics["gpt_calls"] == 2 and metrics["gpt_reviews"] == 0
+        assert not list(tmp_path.glob("decision_*/review.json"))
+        for i, count in enumerate((50, 2)):
+            folder = tmp_path / f"decision_{i:04d}"
+            np.testing.assert_array_equal(np.load(folder / "selected.npy"), candidate()[:count])
+    else:
+        assert events == ["plan", "infer", "review"] * 2
+        assert metrics["gpt_calls"] == 4 and metrics["gpt_reviews"] == 2
 
 
 def test_world_frame_bounded_step_tracks_from_measured_joints():
@@ -294,6 +374,8 @@ def test_codex_multimodal_protocol(tmp_path):
         def __init__(self, argv, cwd):
             self.events = iter(
                 [
+                    {"method": "item/started", "params": {"item": {"type": "contextCompaction"}}},
+                    {"method": "item/completed", "params": {"item": {"type": "contextCompaction"}}},
                     {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "{}"}}},
                     {"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}},
                 ]

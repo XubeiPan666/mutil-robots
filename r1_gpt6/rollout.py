@@ -1,18 +1,22 @@
-"""Run one clean stack-cubes episode with R1 and an optional GPT-6 reviewer."""
+"""Run one clean ACG-Bench episode with R1, an optional GPT reviewer, or GPT alone."""
 
 import argparse
 import base64
+from importlib import import_module
+from tempfile import TemporaryDirectory
 import os
+import shutil
 from pathlib import Path
 import sys
 
 import numpy as np
 import requests
 
-from .action_capacity import GENERATE, GenerationController
 from . import R1_CONFIG
-from .controller import CAMERAS, Coordinator, write_json
-from .reviewer import ApiReviewer, CodexReviewer, MODEL, EFFORT, png
+from .controller import CAMERAS, PLANNING_STAGES, Coordinator, write_json
+from .generate import GENERATION_INSTRUCTIONS, GENERATION_TIMEOUT, GenerationController, MAX_WAYPOINTS_PER_TURN
+from .reviewer import ApiReviewer, CodexReviewer, INSTRUCTIONS, MODEL, EFFORT, png
+from .tasks import TASKS
 
 
 class R1Client:
@@ -46,9 +50,12 @@ class R1Client:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", required=True, choices=["baseline", "observe", "prefix", "correct", "schedule", "continue10", "generate", "initial10"])
-    parser.add_argument("--record-baseline", action="store_true", help="Save R1 candidates and execution records")
+    parser.add_argument("--stage", required=True,
+                        choices=["baseline", "observe", "prefix", "correct", *PLANNING_STAGES, "schedule", "generate"])
+    parser.add_argument("--task", choices=TASKS, default="stack_cubes")
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
+    parser.add_argument("--release-policy", choices=["matched50"],
+                        help="Release the full chunk, with prefix edits only in correction modes")
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5, help="Fixed length for the pure R1 prefix stage")
     parser.add_argument("--output", type=Path, required=True, help="New directory for this episode")
@@ -57,21 +64,14 @@ def main():
                         help="GPT stages only: ChatGPT login (default) or OpenAI Responses API via OPENAI_API_KEY")
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
-    parser.add_argument("--release-policy", choices=["dynamic15", "dynamic50", "fixed50", "matched50", "legacy"])
-    parser.add_argument("--plan-length", type=int, choices=[10, 25, 50, 100], default=50)
-    parser.add_argument("--execute-length", type=int)
-    parser.add_argument("--edit-limit", type=int, choices=[10, 25, 50])
     args = parser.parse_args()
-    execute_length = args.plan_length if args.execute_length is None else args.execute_length
-    if not 1 <= execute_length <= args.plan_length:
-        parser.error("execute-length must be between 1 and plan-length")
-    if (args.plan_length, execute_length) != (50, 50) and args.stage != "generate":
-        parser.error("variable plan and execution lengths require generate")
-    if args.edit_limit is not None and (args.stage, args.release_policy) != ("correct", "matched50"):
-        parser.error("edit-limit requires correct and matched50")
-    if args.release_policy is not None and args.stage != "correct":
-        parser.error("--release-policy requires --stage correct")
-    release_policy = (args.release_policy or "dynamic50") if args.stage == "correct" else None
+    if args.release_policy and args.stage not in ("correct", *PLANNING_STAGES):
+        parser.error("--release-policy requires correct, plan_correct or plan_only")
+    if args.stage == "plan_only":
+        args.release_policy = "matched50"
+    task = TASKS[args.task]
+    if args.condition not in task.conditions:
+        parser.error(f"{args.task} supports conditions: {task.conditions}")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be an unsigned 32-bit integer")
     if args.max_sim_steps < 1:
@@ -83,25 +83,26 @@ def main():
     factory = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    client = R1Client(f"http://127.0.0.1:{args.port}", args.seed)
+    generates = args.stage == "generate"
+    client = None if generates else R1Client(f"http://127.0.0.1:{args.port}", args.seed)
     reviewer = None
+    reviewer_workspace = None
     try:
-        generates = args.stage in ("continue10", "generate", "initial10")
-        health = None if args.stage == "generate" else client.health_check()
-        os.environ["VLA_SERVER_URL"] = client.url
-        sys.path.insert(0, str(factory / "script/MACG/two_arms_stack_cube"))
+        health = client.health_check() if client is not None else None
+        task_dir = f"script/MACG/{task.scene}"
+        sys.path.insert(0, str(factory / task_dir))
         sys.path.insert(0, str(factory))
         os.chdir(factory)
-        import eval_two_arms_stackcube as evaluator
+        evaluator = import_module(task.evaluator)
 
         evaluator.client = client
-        uses_gpt = generates or args.stage in ("observe", "correct", "schedule")
+        uses_gpt = generates or args.stage in ("observe", "correct", *PLANNING_STAGES, "schedule")
         write_json(
             out / "run.json",
             dict(
                 stage=args.stage,
-                release_policy=release_policy,
-                plan_length=args.plan_length, execute_length=execute_length, edit_limit=args.edit_limit,
+                release_policy=args.release_policy,
+                task=args.task,
                 seed=args.seed,
                 condition=args.condition,
                 policy=health,
@@ -111,30 +112,37 @@ def main():
                 prefix=args.prefix if args.stage == "prefix" else None,
                 max_sim_steps=args.max_sim_steps,
                 max_waypoints=args.max_waypoints,
+                max_generated_waypoints=MAX_WAYPOINTS_PER_TURN if generates else None,
             ),
         )
         if uses_gpt:
+            instructions = GENERATION_INSTRUCTIONS if generates else INSTRUCTIONS
+            if args.stage == "plan_only":
+                instructions = (
+                    "On PLAN choose the two R1 instructions from the supplied vocabulary based on observations. "
+                    "Respond only with the plan schema. Compare previous and current RGB images, robot state "
+                    "and executed commands. Negative gripper commands close, positive open. Do not use tools."
+                )
+            elif args.stage == "plan_correct":
+                instructions = (
+                    "Alternate PLAN and REVIEW calls. On PLAN choose the two R1 instructions from "
+                    "the supplied vocabulary based on observations. Respond only with the plan schema. "
+                    "The following action review rules apply only on REVIEW calls.\n" + INSTRUCTIONS
+                )
+            timeout = GENERATION_TIMEOUT if generates else 300
             if args.reviewer == "api":
-                if generates:
-                    raise ValueError("Paired generation uses the Codex reviewer")
-                reviewer = ApiReviewer()
+                reviewer = ApiReviewer(timeout=timeout, instructions=instructions)
             else:
-                agent_dir = out / "reviewer"
-                agent_dir.mkdir()
-                reviewer = CodexReviewer(agent_dir, timeout=max(600, 12 * args.plan_length), instructions=GENERATE) if generates else CodexReviewer(agent_dir)
-        controller = GenerationController if generates else Coordinator
-        hybrid = controller(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
-                             release_policy=None if release_policy == "legacy" else release_policy)
-        if generates:
-            hybrid.plan_length = args.plan_length
-            hybrid.execute_length = execute_length
-        hybrid.edit_limit = args.edit_limit
-        hybrid.record_baseline = args.record_baseline and args.stage == "baseline"
-        reversed_order = args.condition in ("reorder", "syncreorder")
+                reviewer_workspace = TemporaryDirectory(prefix="r1-review-")
+                reviewer = CodexReviewer(reviewer_workspace.name, timeout=timeout, instructions=instructions)
+        coordinator = GenerationController if generates else Coordinator
+        hybrid = coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
+                             release_policy=args.release_policy)
+        hybrid.task = args.task
         config = evaluator.Args(
             seed=args.seed,
-            status="two_arms_stack_cube_" + ("21" if reversed_order else "12"),
-            phase_config=f"script/MACG/two_arms_stack_cube/stack_cubes_{args.condition}.yaml",
+            status=task.status(args.condition),
+            phase_config=f"{task_dir}/{args.task}_{args.condition}.yaml",
             sim_backend="cpu",
             record_dir=str(out / "video"),
             quiet=True,
@@ -142,15 +150,22 @@ def main():
             timeout_s=float("inf"),
         )
         metrics = evaluator.main(config, hybrid=hybrid, waypoint_budget=args.max_waypoints, max_sim_steps=args.max_sim_steps)
-        metrics["r1_predictions"] = client.index
-        write_json(out / "metrics.json", metrics)
+        metrics_pending = out / "metrics.json.tmp"
+        write_json(metrics_pending, metrics)
+        metrics_pending.replace(out / "metrics.json")
     except Exception as exc:
         write_json(out / "error.json", dict(type=type(exc).__name__, detail=str(exc)))
         raise
     finally:
         if reviewer is not None:
             reviewer.close()
-        client.session.close()
+        if reviewer_workspace is not None:
+            stderr_log = Path(reviewer_workspace.name) / "stderr.log"
+            if stderr_log.is_file():
+                shutil.copyfile(stderr_log, out / "reviewer.stderr.log")
+            reviewer_workspace.cleanup()
+        if client is not None:
+            client.session.close()
 
 
 if __name__ == "__main__":

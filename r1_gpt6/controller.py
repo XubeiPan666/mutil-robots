@@ -12,6 +12,7 @@ from .upstream.gate_assessment import validate_assessment
 from .upstream.validation import validate_response
 
 ARMS = ("left", "right")
+PLANNING_STAGES = ("plan_correct", "plan_only")
 CAMERAS = ("global_image", "image_agent0", "image_agent1")
 
 
@@ -19,43 +20,41 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf8")
 
 
-class InvalidPolicyDecision(ValueError):
-    """A model response that cannot be executed under the experiment protocol."""
-
-
-def apply_decision(req, decision, candidate, arms):
+def apply_decision(req, decision, candidate, arms, *, arm_names=ARMS):
     """Validate the full review and prepare Cartesian goals for online execution."""
     mode, stage = decision["mode"], req["stage"]
     n = decision["steps"]
     behaviors = decision["arm_behavior"]
-    phase = decision["next_phase"]
+    phase = decision.get("next_phase")
     if decision["request_id"] != req["request_id"]:
         raise ValueError("Stale review")
-    if type(phase) is not int or phase not in req["phases"] or (stage != "schedule" and phase != req["current_phase"]):
+    if stage == "plan_correct":
+        if "next_phase" in decision:
+            raise ValueError("Review cannot schedule the next action")
+    elif type(phase) is not int or phase not in req["phases"] or (stage != "schedule" and phase != req["current_phase"]):
         raise ValueError("Invalid phase selection")
-    if mode not in ("student", "edit", "eef") or set(behaviors) != set(ARMS):
+    if len(arms) != len(arm_names) or candidate.shape[1] != 8 * len(arm_names):
+        raise ValueError("Candidate and robot layouts must agree")
+    if mode not in ("student", "edit", "eef") or set(behaviors) != set(arm_names):
         raise ValueError("Invalid paired action decision")
-    extended = "release_policy" in req
-    cap = min(req["step_limits"][mode], len(candidate), req["remaining_waypoints"])
+    matched = req.get("release_policy") == "matched50"
+    limit = 50 if matched else (15 if mode == "student" else 5)
+    cap = min(limit, len(candidate), req["remaining_waypoints"])
     if type(n) is not int or not 1 <= n <= cap:
         raise ValueError(f"Invalid review mode={mode} steps={n!r} effective_limit={cap}")
-    if (req.get("release_policy") == "matched50" or (mode == "student" and req.get("release_policy") == "fixed50")) and n != cap:
-        raise ValueError(f"Fixed approval must release {cap} waypoints")
-    m = decision["correct_steps"] if extended else (0 if mode == "student" else n)
-    if type(m) is not int or not (m == 0 if mode == "student" else 1 <= m <= n):
+    corrected = decision.get("correct_steps") if matched else (0 if mode == "student" else n)
+    if matched and n != cap:
+        raise ValueError(f"Matched release requires exactly {cap} waypoints")
+    if type(corrected) is not int or not (corrected == 0 if mode == "student" else 1 <= corrected <= n):
         raise ValueError("Expected zero corrected steps for student or 1..steps for edit/eef")
-    if m > req.get("edit_limit", cap):
-        raise ValueError("Correction exceeds assigned editable prefix")
     if any(b not in ("follow", "hold", "correct") for b in behaviors.values()):
         raise ValueError("Unknown arm behavior")
     if (mode == "student") != all(b == "follow" for b in behaviors.values()):
         raise ValueError("Inconsistent mode/arm behavior")
-    if extended and mode != "student" and "correct" not in behaviors.values() and "hold" not in behaviors.values():
-        raise ValueError("Missing intervention")
     validate_assessment(decision, req)
     output = candidate[:n].copy()
     corrections = {}
-    for i, name in enumerate(ARMS):
+    for i, name in enumerate(arm_names):
         behavior = behaviors[name]
         local = {
             **decision,
@@ -64,46 +63,144 @@ def apply_decision(req, decision, candidate, arms):
             "target": decision["target"][name],
         }
         path = req["student_eef_trajectory"][name]
-        local["steps"] = m if behavior == "correct" else n
-        validate_response(local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path},
-                          cap=cap if extended else None)
+        local["steps"] = corrected if behavior == "correct" else n
+        validate_response(
+            local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path},
+            cap=cap if matched else None,
+        )
         if stage == "observe" or behavior == "follow":
             continue
         arm = arms[i]
-        joint = output[:m, i * 8 : i * 8 + 7]
-        grip = output[:m, i * 8 + 7]
+        joint = output[:corrected, i * 8 : i * 8 + 7]
+        grip = output[:corrected, i * 8 + 7]
         if behavior == "hold":
             joint[:] = arm.q[:7]
             grip[:] = req["previous_gripper_command"][name]
         elif mode == "edit":
-            corrections[i] = (arm, edited_targets(path, m, local["edit"]))
+            corrections[i] = (arm, edited_targets(path, corrected, local["edit"], cap=cap))
             if local["edit"]["gripper"] != "keep":
                 grip[:] = -1 if local["edit"]["gripper"] == "closed" else 1
         else:
-            corrections[i] = (arm, [local["target"]] * m)
+            corrections[i] = (arm, [local["target"]] * corrected)
             grip[:] = -1 if local["target"]["gripper_closed"] else 1
     if stage == "observe":
         return candidate[:req["remaining_waypoints"]], req["current_phase"], corrections
     return output, phase, corrections
 
 
+# Independent choices, with the same wording as the benchmark's atomic instructions.
+ACG_COMMANDS = {
+    "stack_bowls": {
+        "left": ["Pick up the bowl.", "Place the bowl on the plate on the left.", "Place the bowl on the plate on the right.", "Recover.", "Wait for the other robots.", "Wait for the other robot."],
+        "right": ["Pick up the bowl.", "Place the bowl on the plate on the left.", "Place the bowl on the plate on the right.", "Recover.", "Wait for the other robots.", "Wait for the other robot."],
+    },
+    "stack_cubes": {
+        "left": ["Pick up the blue cube.", "Pick up the green cube.", "Place the blue cube on the target.", "Place the green cube on the target.", "Recover.", "Wait for the other robots.", "Wait for the other robot."],
+        "right": ["Pick up the blue cube.", "Pick up the green cube.", "Place the blue cube on the target.", "Place the green cube on the target.", "Recover.", "Wait for the other robots.", "Wait for the other robot."],
+    },
+    "push_cubes": {
+        "left": ["Move to the blue cube.", "Move to the green cube.", "Push the blue cube to the target.", "Push the green cube to the target.", "Wait for the other robots.", "Wait for the other robot."],
+        "right": ["Move to the blue cube.", "Move to the green cube.", "Push the blue cube to the target.", "Push the green cube to the target.", "Wait for the other robots.", "Wait for the other robot."],
+    },
+    "place_burger_fries": {
+        "left": ["Pick up the burger.", "Pick up the fries.", "Place the burger on the plate on the left.", "Place the fries on the plate on the right.", "Recover.", "Wait for the other robots.", "Wait for the other robot."],
+        "right": ["Pick up the burger.", "Pick up the fries.", "Place the burger on the plate on the left.", "Place the fries on the plate on the right.", "Recover.", "Wait for the other robots.", "Wait for the other robot."],
+    },
+    "place_can_basket": {
+        "left": ["Pick up the can.", "Place the can into the basket.", "Recover.", "Wait for the other robot."],
+        "right": ["Pick up the basket.", "Hold the basket in position.", "Recover.", "Wait for the other robot."],
+    },
+    "place_object_cabinet": {
+        "left": ["Pick up the green box.", "Place the green box in the drawer.", "Recover.", "Wait for the other robot."],
+        "right": ["Grab the drawer handle.", "Pull the drawer open.", "Hold the drawer open.", "Recover.", "Wait for the other robot."],
+    },
+    "place_cube_in_bowl": {
+        "left": ["Pick up the cube.", "Place the cube inside the bowl.", "Recover.", "Wait for the other robot."],
+        "right": ["Pick up the bowl.", "Place the bowl on the tray in the center.", "Recover.", "Wait for the other robot."],
+    },
+    "place_object_bowl_cabinet": {
+        "left": ["Pick up the bowl.", "Place the bowl in the drawer.", "Recover.", "Wait for the other robot."],
+        "right": ["Grab the drawer handle.", "Pull the drawer open.", "Hold the drawer open.", "Recover.", "Wait for the other robot."],
+    },
+}
+
+TASK_GOALS = {
+    "stack_bowls": "Place both bowls on their assigned plates.",
+    "stack_cubes": "Place both cubes on the target stack.",
+    "push_cubes": "Push both cubes to their marked targets.",
+    "place_burger_fries": "Place the burger and fries on their assigned plates.",
+    "place_can_basket": "Place the can into the basket while the other arm holds the basket.",
+    "place_object_cabinet": "Open the drawer and place the green box inside.",
+    "place_cube_in_bowl": "Place the cube inside the bowl on the center tray.",
+    "place_object_bowl_cabinet": "Open the drawer and place the bowl inside.",
+}
+
+
 class Coordinator:
-    def __init__(self, stage, reviewer, directory, prefix, condition, seed, arm_factory=RobotArm, release_policy=None):
+    def __init__(self, stage, reviewer, directory, prefix, condition, seed, arm_factory=RobotArm, *, release_policy=None):
         self.stage = stage
         self.reviewer = reviewer
         self.directory = directory
         self.prefix = prefix
         self.condition = condition
+        self.release_policy = release_policy
+        self.task = "stack_cubes"
         self.seed = seed
         self.arm_factory = arm_factory
-        self.release_policy = release_policy
-        self.edit_limit = None
-        self.record_baseline = False
         self.previous = None
         self.previous_images = {}
         self.index = 0
         self.next_phase = None
         self.corrections = {}
+
+    def plan_instructions(self, planner, example, sim_step, max_sim_steps):
+        """Ask GPT before each R1 call, without phase IDs, simulator truth or a candidate."""
+        if self.task not in ACG_COMMANDS or self.stage not in PLANNING_STAGES:
+            raise ValueError(f"Unsupported instruction planning task: {self.task}")
+        commands = ACG_COMMANDS[self.task]
+        folder = self.directory / f"decision_{self.index:04d}"
+        folder.mkdir()
+        robot = {}
+        for i, name in enumerate(ARMS):
+            arm = self.arm_factory(planner.planner[i], planner.env_agent[i])
+            robot[name] = dict(id=f"panda-{i}", joints_and_fingers=arm.q.tolist(),
+                               tcp=pose(arm.measured), last_gripper_command=float(example[f"gripper_position_agent{i}"]))
+        request = dict(
+            operation="PLAN", request_id=uuid.uuid4().hex, step_id=self.index,
+            goal=TASK_GOALS[self.task],
+            guidance=("Choose one instruction per arm for R1 now. Check actual object motion and grasp from "
+                      "images, not commands alone. Repeat or retry earlier actions when needed. A released "
+                      "object may have fallen outside. Recover means withdraw the arm. Explain briefly. "
+                      "Use only the listed atomic instructions and do not infer simulator truth."),
+            choices=commands, robots=robot, sim_step=sim_step, max_sim_steps=max_sim_steps,
+            previous=self.previous,
+        )
+        fields = {name: {"type": "string", "enum": values} for name, values in commands.items()}
+        fields.update(request_id={"type": "string", "enum": [request["request_id"]]}, reason={"type": "string"})
+        schema = dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+        images = {"previous_" + k: v for k, v in self.previous_images.items()}
+        for key in CAMERAS:
+            images["current_" + key] = png(example[key])
+            (folder / (key + ".png")).write_bytes(images["current_" + key])
+        write_json(folder / "plan_request.json", request)
+        plan = self.reviewer.review_content(json.dumps(request, allow_nan=False), images, schema)
+        write_json(folder / "plan.json", plan)
+        if (plan.get("request_id") != request["request_id"] or not isinstance(plan.get("reason"), str)
+                or any(plan.get(name) not in commands[name] for name in ARMS)):
+            raise ValueError("Invalid or stale GPT instruction plan")
+        prompt = f"{plan['left']} | {plan['right']}"
+        if self.stage == "plan_only":
+            self.previous_images = {key: images["current_" + key] for key in CAMERAS}
+            self.previous = dict(
+                current_state={name: robot[name]["joints_and_fingers"] for name in ARMS},
+                current_eef={name: robot[name]["tcp"] for name in ARMS},
+                prompt=prompt,
+                source=self.stage,
+            )
+        return prompt
+
+    def needs_r1(self):
+        return True
 
     def select(self, planner, example, candidate, phase, phases, remaining=1500, *,
                sim_step=0, max_sim_steps=4000, control_freq=20):
@@ -111,19 +208,21 @@ class Coordinator:
         if candidate.shape != (50, 16) or not np.isfinite(candidate).all():
             raise ValueError("Expected a finite absolute R1 action chunk (50, 16)")
         if self.stage == "baseline":
-            if self.record_baseline:
-                folder = self.directory / f"decision_{self.index:04d}"
-                folder.mkdir()
-                np.save(folder / "r1.npy", candidate)
-                write_json(folder / "request.json", dict(sim_step=sim_step, phase=phase, prompt=example["task"]))
-                self.selected = candidate[:remaining]
-                self.previous = {}
-                self.index += 1
             return candidate[:remaining]
         if self.stage == "prefix":
             return candidate[: min(self.prefix, remaining)]
         folder = self.directory / f"decision_{self.index:04d}"
-        folder.mkdir()
+        if self.stage == "plan_only":
+            # Do not preview or send the R1 trajectory to GPT in this ablation.
+            if self.previous is None or self.previous["prompt"] != example["task"] or "execution" in self.previous:
+                raise ValueError("A fresh GPT instruction pair is required before R1 execution")
+            self.selected = candidate[:remaining]
+            self.previous["selected_steps"] = len(self.selected)
+            np.save(folder / "r1.npy", candidate)
+            self.index += 1
+            return self.selected
+        if self.stage != "plan_correct":
+            folder.mkdir()
         arms = [self.arm_factory(planner.planner[i], planner.env_agent[i]) for i in range(2)]
         h = min(15, remaining, len(candidate))
         left, right = example["task"].split("|", 1)
@@ -131,7 +230,7 @@ class Coordinator:
             request_id=uuid.uuid4().hex,
             step_id=self.index,
             stage=self.stage,
-            task="stack cubes",
+            task=self.task.replace("_", " "),
             condition=self.condition,
             seed=self.seed,
             current_phase=phase,
@@ -153,31 +252,26 @@ class Coordinator:
             current_eef={},
             student_eef_trajectory={},
         )
-        if self.release_policy:
-            full = min(len(candidate), remaining)
-            student = h if self.release_policy == "dynamic15" else full
-            request.update(release_policy=self.release_policy, prefix_cap=full,
-                           step_limits={"student": student, "edit": full, "eef": full})
-        if self.edit_limit is not None:
-            request["edit_limit"] = min(self.edit_limit, request["prefix_cap"])
+        if self.release_policy == "matched50":
+            cap = min(50, remaining, len(candidate))
+            request.update(release_policy=self.release_policy, prefix_cap=cap,
+                           step_limits=dict(student=cap, edit=cap, eef=cap))
         for i, name in enumerate(ARMS):
             request["current_state"][name] = arms[i].q.tolist()
             request["previous_gripper_command"][name] = float(example[f"gripper_position_agent{i}"])
             request["current_eef"][name] = pose(arms[i].measured)
             request["student_eef_trajectory"][name] = arms[i].preview(candidate[:, i * 8 : i * 8 + 8])
         images = {key: png(example[key]) for key in CAMERAS}
-        for key, data in images.items():
-            (folder / (key + ".png")).write_bytes(data)
+        if self.stage != "plan_correct":
+            for key, data in images.items():
+                (folder / (key + ".png")).write_bytes(data)
         write_json(folder / "request.json", request)
         np.save(folder / "r1.npy", candidate)
         payload = {"previous_" + k: v for k, v in self.previous_images.items()}
         payload.update({"current_" + k: v for k, v in images.items()})
         decision = self.reviewer.review(request, payload)
         write_json(folder / "review.json", decision)
-        try:
-            selected, self.next_phase, self.corrections = apply_decision(request, decision, candidate, arms)
-        except (ValueError, KeyError, TypeError) as exc:
-            raise InvalidPolicyDecision(str(exc)) from exc
+        selected, self.next_phase, self.corrections = apply_decision(request, decision, candidate, arms)
         self.selected = selected
         if not self.corrections:
             np.save(folder / "selected.npy", selected)
@@ -204,7 +298,7 @@ class Coordinator:
     def record_execution(self, waypoints, sim_steps, ended, last0, last1, grippers, success, terminated, truncated):
         if self.previous is None:
             return
-        if self.corrections or self.record_baseline:
+        if self.corrections or self.stage == "plan_only":
             np.save(self.directory / f"decision_{self.index - 1:04d}" / "selected.npy", self.selected[:waypoints])
         result = dict(
             waypoints_started=waypoints,
