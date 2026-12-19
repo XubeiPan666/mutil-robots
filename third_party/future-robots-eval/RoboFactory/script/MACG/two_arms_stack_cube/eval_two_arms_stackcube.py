@@ -625,7 +625,10 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
         cnt += 1
         action_array = None
         if hybrid is None or hybrid.needs_r1():
-            infer_result = get_unified_model_answer(unified_example)
+            if hybrid is not None and getattr(hybrid, "stage", None) in ("plan_correct", "plan_only"):
+                unified_example["task"] = hybrid.plan_instructions(
+                    planner, unified_example, total_sim_steps, max_sim_steps
+                )            infer_result = get_unified_model_answer(unified_example)
             action_array = np.asarray(infer_result['actions'])
             r1_predictions += 1
         if hybrid is not None:
