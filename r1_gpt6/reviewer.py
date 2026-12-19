@@ -26,21 +26,21 @@ use the same simulation world frame, metres and wxyz. Joint targets are absolute
 radians. Negative gripper command closes, positive opens. Use only supplied
 RGB images, measurements, instructions and proposal. Do not use tools.
 Review both complete 50-waypoint previews. Choose an integer steps count:
-follow the release rule and the step_limits included in each request.
+use the release policy and per-mode step limits provided in each request.
 Each waypoint can require several environment control steps. Compare previous_ images
 (before the preceding action) with current_ images (after it).
 For student use follow/follow. For edit/eef label each arm follow, hold or
 correct. Hold freezes its measured joints and keeps its gripper command.
 For corrected arms use world-frame offsets (edit) or a nearby absolute TCP
 target (eef); max 0.05 m, 0.35 rad. Return valid JSON only. Use zero offsets,
-keep and a unit quaternion for unused fields. If the schema includes next_phase,
-select it for the next proposal only. Outside schedule mode copy current_phase. In observe
+keep and a unit quaternion for unused fields. Select next_phase for the next
+proposal only; outside schedule mode it must equal current_phase. In observe
 mode report the decision you would make, without controlling execution.
 """
 )
 
 
-def decision_schema(request, *, arm_names=("left", "right")):
+def decision_schema(request):
     schema = response_schema(request["request_id"])
     fields = schema["properties"]
     fields["mode"]["enum"] = ["student", "edit", "eef"]
@@ -48,41 +48,37 @@ def decision_schema(request, *, arm_names=("left", "right")):
     fields["arm_behavior"] = {
         "type": "object",
         "additionalProperties": False,
-        "required": list(arm_names),
-        "properties": dict.fromkeys(arm_names, behavior),
+        "required": ["left", "right"],
+        "properties": {"left": behavior, "right": behavior},
     }
-    for key in ("target", "edit"):
-        arm = fields[key]["properties"]["left"]
-        fields[key]["properties"] = dict.fromkeys(arm_names, arm)
-        fields[key]["required"] = list(arm_names)
-    if request["stage"] != "plan_correct":
-        phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
-        fields["next_phase"] = {"type": "integer", "enum": phases}
+    phases = list(map(int, request["phases"])) if request["stage"] == "schedule" else [request["current_phase"]]
+    fields["next_phase"] = {"type": "integer", "enum": phases}
     fields["steps"]["maximum"] = request["prefix_cap"]
     if request.get("release_policy") == "matched50":
-        cap = request["prefix_cap"]
-        fields["steps"]["minimum"] = cap
-        fields["correct_steps"] = {"type": "integer", "minimum": 0, "maximum": cap}
+        fields["steps"]["minimum"] = request["prefix_cap"]
+    if "release_policy" in request:
+        fields["correct_steps"] = {"type": "integer", "minimum": 0, "maximum": request.get("edit_limit", request["prefix_cap"])}
     schema["required"] = list(fields)
     return schema
 
 
 def review_prompt(request):
     cap = request["prefix_cap"]
-    visible = {key: value for key, value in request.items() if key not in ("condition", "seed")}
-    if request["stage"] == "plan_correct":
-        visible.pop("current_phase", None)
-        visible["operation"] = "REVIEW"
-    if request["stage"] != "schedule":
-        visible.pop("phases", None)
-    if request.get("release_policy") == "matched50":
-        return (f"All modes must release exactly {cap} waypoints. For student use correct_steps=0. "
-                f"For edit/eef choose correct_steps from 1 to {cap}. Apply changes only to that prefix; "
-                "the remaining waypoints follow the original R1 joint and gripper targets. "
-                "Consider how the trajectory rejoins the original targets.\n"
-                + json.dumps(visible, allow_nan=False))
+    if "release_policy" in request:
+        if request["release_policy"] == "matched50":
+            return (f"All modes must release exactly {cap} steps. For student set correct_steps=0. "
+                    f"For edit/eef set correct_steps between 1 and {request.get('edit_limit', cap)}; the remainder follows R1. "
+                    + json.dumps(request, allow_nan=False))
+        student = request["step_limits"]["student"]
+        release = (f"student must release exactly {student}" if request["release_policy"] == "fixed50"
+                   else f"student chooses 1..{student}; release the full allowed prefix if appropriate")
+        return (f"{release}. For student set correct_steps=0. For edit/eef choose 1 <= correct_steps <= steps <= {cap}. "
+                "steps counts the total released prefix. Apply edits, holds or the absolute goal for its first "
+                "correct_steps only. Subsequent released waypoints follow the original absolute R1 targets, "
+                "including gripper commands; check the rejoin, or end the release at the correction boundary. "
+                "Choose a shorter prefix when a fresh observation is needed.\n" + json.dumps(request, allow_nan=False))
     return (f"Choose steps this turn: student 1..{cap}, edit/eef 1..{min(5, cap)}.\n"
-            + json.dumps(visible, allow_nan=False))
+            + json.dumps(request, allow_nan=False))
 
 
 def png(image):
@@ -92,7 +88,7 @@ def png(image):
 
 
 class ApiReviewer:
-    def __init__(self, timeout=300, *, instructions=INSTRUCTIONS):
+    def __init__(self, timeout=300):
         key = os.environ.get("OPENAI_API_KEY", "").strip()
         if not key:
             raise RuntimeError("--reviewer api requires OPENAI_API_KEY in the evaluation environment")
@@ -104,14 +100,10 @@ class ApiReviewer:
         self.session = requests.Session()
         self.session.auth = bearer_auth
         self.timeout = timeout
-        self.instructions = instructions
         self.previous_response_id = None
 
     def review(self, request, images):
-        return self.review_content(review_prompt(request), images, decision_schema(request))
-
-    def review_content(self, prompt, images, schema):
-        content = [{"type": "input_text", "text": prompt}]
+        content = [{"type": "input_text", "text": review_prompt(request)}]
         for label, data in images.items():
             content.append({"type": "input_text", "text": label})
             image_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
@@ -119,10 +111,10 @@ class ApiReviewer:
         payload = dict(
             model=MODEL,
             reasoning={"effort": EFFORT},
-            instructions=self.instructions,
+            instructions=INSTRUCTIONS,
             input=[{"role": "user", "content": content}],
             text={"format": {"type": "json_schema", "name": "r1_decision", "strict": True,
-                             "schema": schema}},
+                             "schema": decision_schema(request)}},
             store=True,
         )
         if self.previous_response_id:
@@ -195,13 +187,13 @@ class CodexReviewer:
             raise
 
     def review(self, request, images):
-        return self.review_content(review_prompt(request), images, decision_schema(request))
-
-    def review_content(self, prompt, images, schema):
-        content = [{"type": "text", "text": prompt}]
+        content = [{"type": "text", "text": review_prompt(request)}]
         for label, data in images.items():
             content.append({"type": "text", "text": label})
             content.append({"type": "image", "url": "data:image/png;base64," + base64.b64encode(data).decode("ascii")})
+        return self.review_content(content, decision_schema(request))
+
+    def review_content(self, content, schema):
         start = self.rpc.request(
             "turn/start",
             dict(
