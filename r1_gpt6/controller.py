@@ -207,12 +207,6 @@ class Coordinator:
         candidate = np.asarray(candidate)
         if candidate.shape != (50, 16) or not np.isfinite(candidate).all():
             raise ValueError("Expected a finite absolute R1 action chunk (50, 16)")
-        # Evaluators provide the current phase prompt before calling select.
-        # For the unified ACG protocol, replace that rule-scheduled prompt with
-        # a GPT-selected atomic instruction pair immediately before R1 inference
-        # is consumed. This keeps all evaluator scripts on one entry point.
-        if self.stage in PLANNING_STAGES:
-            example["task"] = self.plan_instructions(planner, example, sim_step, max_sim_steps)
         if self.stage == "baseline":
             return candidate[:remaining]
         if self.stage == "prefix":
