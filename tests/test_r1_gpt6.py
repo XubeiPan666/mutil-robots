@@ -143,6 +143,10 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
     assert client.health_check()["config"] == R1_CONFIG
     review = Review()
     control = Coordinator(stage, review, tmp_path, 5, "indomain", 1000, FakeArm)
+    # This test preserves the legacy global-mode contract. The production
+    # correct path uses the adaptive per-arm contract tested below.
+    if stage == "correct":
+        control.adaptive_schema = False
     planner = SimpleNamespace(planner=[0, 1], env_agent=[0, 1])
     for index in range(2):
         actions = np.asarray(client.infer(scene())["actions"])
@@ -236,6 +240,38 @@ def test_correct_outbound_api_preview_and_execution(tmp_path, monkeypatch, mode,
         with pytest.raises(ValueError, match=f"mode={mode} steps={n} effective_limit={limit}"):
             select()
     api.close()
+
+
+def test_acg_correct_uses_adaptive_per_arm_schema(tmp_path):
+    class AdaptiveReview:
+        def review_content(self, prompt, images, schema):
+            import json as codec
+            req = codec.loads(prompt.split("\n", 1)[1])
+            assert req["arm_order"] == ["left", "right"]
+            assert schema["properties"]["steps"]["maximum"] == 50
+            assert set(schema["properties"]["arms"]["properties"]) == {"left", "right"}
+            assert len(images) == 3
+            edit = dict(delta_position=[0.2, 0, 0], delta_rotation_vector=[0, 0, 1], gripper="keep")
+            target = dict(position=[0, 0, 0], quaternion_wxyz=[1, 0, 0, 0], gripper_closed=False)
+            return dict(
+                request_id=req["request_id"], steps=4, reason="left proposal needs a visible correction",
+                assessment=dict(
+                    task_progress=dict(verified_completed=[], currently_attempting="approach", remaining=["grasp"]),
+                    current_subgoal="approach", execution_status="not_started",
+                    execution_evidence="no previous execution", expected_next_intent="approach",
+                    predicted_next_intent="approach", intent_status="misaligned",
+                    intent_evidence="left proposal is offset"),
+                arms=dict(
+                    left=dict(mode="edit", correct_steps=4, edit=edit, target=target),
+                    right=dict(mode="student")),
+            )
+
+    control = Coordinator("correct", AdaptiveReview(), tmp_path, 5, "indomain", 1000, FakeArm)
+    planner = SimpleNamespace(planner=[0, 1], env_agent=[0, 1])
+    selected = control.select(planner, scene(), candidate(), 1, {1: "pick"}, 50, sim_step=0)
+    assert selected.shape == (4, 16)
+    assert set(control.corrections) == {0}
+    assert control.previous["review_mode"] == {"left": "edit", "right": "student"}
 
 
 @pytest.mark.parametrize("mode", ["student", "edit", "eef"])
