@@ -288,7 +288,8 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
             assert fields["steps"]["minimum"] == fields["steps"]["maximum"] == budget
             assert fields["correct_steps"]["maximum"] == budget
             prompt = review_prompt(request)
-            assert '"condition":' not in prompt and '"seed":' not in prompt
+            assert '"condition": "sync"' in prompt
+            assert '"condition_rules":' in prompt and '"seed":' not in prompt
             response = answer(request)
             response.update(mode=mode, steps=budget, correct_steps=0 if mode == "student" else corrected)
             if mode == "student":
@@ -310,7 +311,7 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
 
 
 @pytest.mark.parametrize("stage", ["plan_correct", "plan_only"])
-def test_plan_before_each_r1_call_without_phase_rules(tmp_path, monkeypatch, stage):
+def test_plan_before_each_r1_call_with_phase_rules(tmp_path, monkeypatch, stage):
     from pathlib import Path
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"))
@@ -325,7 +326,11 @@ def test_plan_before_each_r1_call_without_phase_rules(tmp_path, monkeypatch, sta
             i = req["step_id"]
             events.append("plan")
             assert len(images) == (3 if i == 0 else 6)
-            assert not {"seed", "condition", "phases", "current_phase", "student_eef_trajectory"} & req.keys()
+            assert req["condition"] == "indomain"
+            assert req["condition_rules"]
+            assert req["current_phase"] is None
+            assert req["phase_instructions"] == {}
+            assert "student_eef_trajectory" not in req
             if i:
                 assert req["previous"]["execution"]["waypoints_started"] == 50
             return dict(request_id=req["request_id"], left=commands[i], right="Hold the drawer open.", reason="Retry")

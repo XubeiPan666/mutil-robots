@@ -69,12 +69,11 @@ def decision_schema(request, *, arm_names=("left", "right")):
 
 def review_prompt(request):
     cap = request["prefix_cap"]
-    visible = {key: value for key, value in request.items() if key not in ("condition", "seed")}
+    # The benchmark condition is part of the task contract. Hiding it made
+    # reorder and sync indistinguishable from the in-domain task for GPT.
+    visible = {key: value for key, value in request.items() if key != "seed"}
     if request["stage"] == "plan_correct":
-        visible.pop("current_phase", None)
         visible["operation"] = "REVIEW"
-    if request["stage"] != "schedule":
-        visible.pop("phases", None)
     if request.get("release_policy") == "matched50":
         return (f"All modes must release exactly {cap} waypoints. For student use correct_steps=0. "
                 f"For edit/eef choose correct_steps from 1 to {cap}. Apply changes only to that prefix; "
@@ -155,44 +154,72 @@ class CodexReviewer:
     def __init__(self, directory, timeout=300, factory=StdioAppServer, *, instructions=INSTRUCTIONS):
         self.cwd = Path(directory).resolve()
         self.timeout = timeout
-        self.rpc = factory([shutil.which("codex") or "codex", "app-server", "--stdio"], self.cwd)
-        try:
-            self.rpc.request(
-                "initialize",
-                dict(clientInfo=dict(name="r1-review", version="1"), capabilities=dict(experimentalApi=True)),
-                timeout,
+        self.factory = factory
+        self.rpc = None
+        self._check_codex_home()
+        last_error = None
+        for attempt in range(2):
+            self.rpc = factory([shutil.which("codex") or "codex", "app-server", "--stdio"], self.cwd)
+            try:
+                self._initialize(instructions)
+                break
+            except BaseException as error:
+                last_error = error
+                self.close()
+                if attempt == 0:
+                    time.sleep(0.5)
+        else:
+            raise RuntimeError(
+                "Codex app-server failed to initialize after 2 attempts. "
+                "Check CODEX_HOME/auth.json, proxy connectivity and reviewer.stderr.log. "
+                f"Original error: {last_error}"
+            ) from last_error
+
+    def _check_codex_home(self):
+        """Fail early with a useful message instead of a vague stdout-closed RPC error."""
+        configured = os.environ.get("CODEX_HOME")
+        if not configured:
+            return
+        home = Path(configured).expanduser()
+        if not home.is_dir():
+            raise RuntimeError(f"CODEX_HOME does not exist: {home}")
+        if not (home / "auth.json").is_file():
+            raise RuntimeError(f"CODEX_HOME is missing auth.json: {home}")
+
+    def _initialize(self, instructions):
+        self.rpc.request(
+            "initialize",
+            dict(clientInfo=dict(name="r1-review", version="1"), capabilities=dict(experimentalApi=True)),
+            self.timeout,
+        )
+        self.rpc.notify("initialized", {})
+        account = self.rpc.request("account/read", {"refreshToken": False}, self.timeout)
+        if (account.get("account") or {}).get("type") != "chatgpt":
+            raise RuntimeError("Use a personal ChatGPT login in the local Codex CLI.")
+        result = self.rpc.request(
+            "thread/start",
+            dict(
+                cwd=str(self.cwd),
+                model=MODEL,
+                modelProvider="openai",
+                config=dict(model_reasoning_effort=EFFORT),
+                ephemeral=True,
+                sandbox="read-only",
+                approvalPolicy="never",
+                allowProviderModelFallback=False,
+                developerInstructions=instructions,
+            ),
+            self.timeout,
+        )
+        if (result.get("model"), result.get("modelProvider"), result.get("reasoningEffort")) != (
+            MODEL,
+            "openai",
+            EFFORT,
+        ):
+            raise RuntimeError(
+                "Unexpected Codex model or effort: " + str((result.get("model"), result.get("reasoningEffort")))
             )
-            self.rpc.notify("initialized", {})
-            account = self.rpc.request("account/read", {"refreshToken": False}, timeout)
-            if (account.get("account") or {}).get("type") != "chatgpt":
-                raise RuntimeError("Use a personal ChatGPT login in the local Codex CLI.")
-            result = self.rpc.request(
-                "thread/start",
-                dict(
-                    cwd=str(self.cwd),
-                    model=MODEL,
-                    modelProvider="openai",
-                    config=dict(model_reasoning_effort=EFFORT),
-                    ephemeral=True,
-                    sandbox="read-only",
-                    approvalPolicy="never",
-                    allowProviderModelFallback=False,
-                    developerInstructions=instructions,
-                ),
-                timeout,
-            )
-            if (result.get("model"), result.get("modelProvider"), result.get("reasoningEffort")) != (
-                MODEL,
-                "openai",
-                EFFORT,
-            ):
-                raise RuntimeError(
-                    "Unexpected Codex model or effort: " + str((result.get("model"), result.get("reasoningEffort")))
-                )
-            self.thread = result["thread"]["id"]
-        except BaseException:
-            self.close()
-            raise
+        self.thread = result["thread"]["id"]
 
     def review(self, request, images):
         return self.review_content(review_prompt(request), images, decision_schema(request))
@@ -233,4 +260,5 @@ class CodexReviewer:
                 return json.loads(answer)
 
     def close(self):
-        self.rpc.close()
+        if self.rpc is not None:
+            self.rpc.close()

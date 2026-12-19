@@ -31,7 +31,10 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
     try:
         while end_reason is None:
             if hybrid.stage in PLANNING_STAGES:
-                example["task"] = hybrid.plan_instructions(planner, example, steps, max_sim_steps)
+                example["task"] = hybrid.plan_instructions(
+                    planner, example, steps, max_sim_steps,
+                    current_phase=phase, phases=phases,
+                )
             candidate = None
             if hybrid.needs_r1():
                 candidate = np.asarray(infer(example)["actions"])

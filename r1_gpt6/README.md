@@ -111,8 +111,15 @@ python -m r1_gpt6.rollout --task place_burger_fries --condition sync \
 
 The outcome of a one-step episode is a startup check, not a success-rate
 measurement. The evaluator retains condition and seed in the local logs.
-The reviewer receives the active per-arm instructions without the condition
-label or seed. Future phase instructions are only available in schedule mode.
+The reviewer receives the active per-arm instructions, the benchmark condition
+rules, current phase, and phase-specific instructions. The seed is retained in
+local logs but is not sent to GPT.
+
+When using parallel Codex workers, set a distinct `CODEX_HOME` for each worker
+and verify that it contains `auth.json` before launching an episode. The local
+reviewer performs this preflight and retries app-server initialization once.
+Initialization failures are infrastructure errors and must be retried instead
+of being counted as policy failures.
 
 To match the fixed release length from the earlier Stack Cubes experiment,
 add `--release-policy matched50` to a `--stage correct` rollout for any task.

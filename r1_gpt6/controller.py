@@ -147,6 +147,29 @@ TASK_GOALS = {
     "place_object_bowl_cabinet": "Open the drawer and place the bowl inside.",
 }
 
+CONDITION_RULES = {
+    "indomain": (
+        "Follow the task's original phase order. Do not start a later object or "
+        "release before the preceding phase has visibly completed."
+    ),
+    "reorder": (
+        "Follow the task-specific reversed order in phase_instructions. Do not begin "
+        "the phase scheduled later until the earlier reversed-order phase has completed."
+    ),
+    "sync": (
+        "Both arms must satisfy the current synchronized gate before either arm releases "
+        "or advances. Keep an arm waiting while the other catches up."
+    ),
+    "syncreorder": (
+        "Use the reversed placement order while preserving the synchronized pick and "
+        "release gates. Do not release or advance one arm before the paired condition is met."
+    ),
+}
+
+
+def condition_rules(condition):
+    return CONDITION_RULES.get(condition, "Follow the supplied task-specific phase instructions exactly.")
+
 
 class Coordinator:
     def __init__(self, stage, reviewer, directory, prefix, condition, seed, arm_factory=RobotArm, *, release_policy=None):
@@ -170,8 +193,8 @@ class Coordinator:
         self.next_phase = None
         self.corrections = {}
 
-    def plan_instructions(self, planner, example, sim_step, max_sim_steps):
-        """Ask GPT before each R1 call, without phase IDs, simulator truth or a candidate."""
+    def plan_instructions(self, planner, example, sim_step, max_sim_steps, *, current_phase=None, phases=None):
+        """Ask GPT before each R1 call with the active benchmark condition and phase contract."""
         if self.task not in ACG_COMMANDS or self.stage not in PLANNING_STAGES:
             raise ValueError(f"Unsupported instruction planning task: {self.task}")
         commands = ACG_COMMANDS[self.task]
@@ -185,10 +208,15 @@ class Coordinator:
         request = dict(
             operation="PLAN", request_id=uuid.uuid4().hex, step_id=self.index,
             goal=TASK_GOALS[self.task],
+            condition=self.condition,
+            condition_rules=condition_rules(self.condition),
+            current_phase=current_phase,
+            phase_instructions=phases or {},
             guidance=("Choose one instruction per arm for R1 now. Check actual object motion and grasp from "
                       "images, not commands alone. Repeat or retry earlier actions when needed. A released "
                       "object may have fallen outside. Recover means withdraw the arm. Explain briefly. "
-                      "Use only the listed atomic instructions and do not infer simulator truth."),
+                      "Use only the listed atomic instructions. Respect condition_rules and the supplied "
+                      "phase_instructions. Do not infer simulator truth."),
             choices=commands, robots=robot, sim_step=sim_step, max_sim_steps=max_sim_steps,
             previous=self.previous,
         )
@@ -249,6 +277,7 @@ class Coordinator:
             stage="plan_correct" if self.adaptive_schema else self.stage,
             task=self.task.replace("_", " "),
             condition=self.condition,
+            condition_rules=condition_rules(self.condition),
             seed=self.seed,
             current_phase=phase,
             phases=phases,
