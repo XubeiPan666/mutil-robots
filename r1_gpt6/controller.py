@@ -137,32 +137,39 @@ ACG_COMMANDS = {
 }
 
 TASK_GOALS = {
-    "stack_bowls": "Place both bowls on their assigned plates.",
-    "stack_cubes": "Place both cubes on the target stack.",
-    "push_cubes": "Push both cubes to their marked targets.",
-    "place_burger_fries": "Place the burger and fries on their assigned plates.",
-    "place_can_basket": "Place the can into the basket while the other arm holds the basket.",
-    "place_object_cabinet": "Open the drawer and place the green box inside.",
-    "place_cube_in_bowl": "Place the cube inside the bowl on the center tray.",
-    "place_object_bowl_cabinet": "Open the drawer and place the bowl inside.",
+    "stack_bowls": (
+        "Success means both bowls are stably placed on their assigned plates, with no bowl left in a gripper."
+    ),
+    "stack_cubes": "Success means both cubes are stably placed on the target stack in the required order.",
+    "push_cubes": "Success means both cubes have been pushed to their marked target regions.",
+    "place_burger_fries": "Success means the burger and fries are stably placed on their assigned plates.",
+    "place_can_basket": (
+        "Success means the can is inside the basket while the basket is held or stabilized by the other arm."
+    ),
+    "place_object_cabinet": "Success means the drawer is open and the green box is inside the drawer.",
+    "place_cube_in_bowl": "Success means the cube is inside the bowl and the bowl is on the center tray.",
+    "place_object_bowl_cabinet": "Success means the drawer is open and the bowl is inside the drawer.",
 }
 
 CONDITION_RULES = {
     "indomain": (
-        "Follow the task's original phase order. Do not start a later object or "
-        "release before the preceding phase has visibly completed."
+        "Evaluation condition: use the task's original in-domain object/order semantics. "
+        "This describes the required outcome, not a fixed execution script. You may choose "
+        "any valid atomic instruction at each observation."
     ),
     "reorder": (
-        "Follow the task-specific reversed order in phase_instructions. Do not begin "
-        "the phase scheduled later until the earlier reversed-order phase has completed."
+        "Evaluation condition: the required object/order is reversed relative to the in-domain "
+        "condition. The final behavior must satisfy that reversed order, but you may freely "
+        "plan and retry atomic instructions."
     ),
     "sync": (
-        "Both arms must satisfy the current synchronized gate before either arm releases "
-        "or advances. Keep an arm waiting while the other catches up."
+        "Evaluation condition: the relevant two-arm pickup/release events must be synchronized. "
+        "The condition is a success requirement, not a prescribed phase schedule. Plan freely "
+        "while keeping both arms coordinated."
     ),
     "syncreorder": (
-        "Use the reversed placement order while preserving the synchronized pick and "
-        "release gates. Do not release or advance one arm before the paired condition is met."
+        "Evaluation condition: use the reversed object/order semantics and satisfy the synchronized "
+        "pickup/release requirements. These are public task requirements, not a fixed action script."
     ),
 }
 
@@ -179,6 +186,9 @@ class Coordinator:
         self.prefix = prefix
         self.condition = condition
         self.release_policy = release_policy
+        # plan_correct is the free-planning experiment. GPT receives the public
+        # goal and condition, but no externally imposed phase table.
+        self.free_planning = stage == "plan_correct"
         # New ACG runs use the same per-arm adaptive review contract as
         # RoboFactory. Legacy observe, plan-only and matched50 runs keep their
         # old contract so their archived outputs remain readable.
@@ -210,13 +220,13 @@ class Coordinator:
             goal=TASK_GOALS[self.task],
             condition=self.condition,
             condition_rules=condition_rules(self.condition),
-            current_phase=current_phase,
-            phase_instructions=phases or {},
+            planning_mode="free" if self.free_planning else "phase_guided",
             guidance=("Choose one instruction per arm for R1 now. Check actual object motion and grasp from "
                       "images, not commands alone. Repeat or retry earlier actions when needed. A released "
                       "object may have fallen outside. Recover means withdraw the arm. Explain briefly. "
-                      "Use only the listed atomic instructions. Respect condition_rules and the supplied "
-                      "phase_instructions. Do not infer simulator truth."),
+                      "Use only the listed atomic instructions. Treat the goal and condition_rules as public "
+                      "success requirements. Plan freely from the observations and do not follow a hidden "
+                      "phase schedule."),
             choices=commands, robots=robot, sim_step=sim_step, max_sim_steps=max_sim_steps,
             previous=self.previous,
         )
@@ -278,9 +288,8 @@ class Coordinator:
             task=self.task.replace("_", " "),
             condition=self.condition,
             condition_rules=condition_rules(self.condition),
+            planning_mode="free" if self.free_planning else "phase_guided",
             seed=self.seed,
-            current_phase=phase,
-            phases=phases,
             prompt=example["task"],
             prefix_cap=h,
             remaining_waypoints=remaining,
@@ -299,6 +308,8 @@ class Coordinator:
             current_eef={},
             student_eef_trajectory={},
         )
+        if not self.free_planning:
+            request.update(current_phase=phase, phases=phases)
         if self.release_policy == "matched50":
             cap = min(50, remaining, len(candidate))
             request.update(release_policy=self.release_policy, prefix_cap=cap,

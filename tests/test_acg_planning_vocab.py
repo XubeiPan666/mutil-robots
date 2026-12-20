@@ -33,3 +33,9 @@ def test_every_acg_task_has_per_arm_atomic_choices():
 def test_planning_guard_is_task_agnostic():
     source = (ROOT / "r1_gpt6/rollout.py").read_text(encoding="utf8")
     assert "currently supports place_object_bowl_cabinet only" not in source
+
+
+def test_free_plan_does_not_require_a_phase_table():
+    source = (ROOT / "r1_gpt6/controller.py").read_text(encoding="utf8")
+    assert 'planning_mode="free" if self.free_planning else "phase_guided"' in source
+    assert "do not follow a hidden" in source.lower()

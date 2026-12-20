@@ -69,8 +69,8 @@ def decision_schema(request, *, arm_names=("left", "right")):
 
 def review_prompt(request):
     cap = request["prefix_cap"]
-    # The benchmark condition is part of the task contract. Hiding it made
-    # reorder and sync indistinguishable from the in-domain task for GPT.
+    # The public benchmark condition and success requirements are part of the
+    # task contract. Free planning intentionally omits a fixed phase table.
     visible = {key: value for key, value in request.items() if key != "seed"}
     if request["stage"] == "plan_correct":
         visible["operation"] = "REVIEW"

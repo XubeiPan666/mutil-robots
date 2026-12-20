@@ -88,6 +88,11 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
             if end_reason:
                 break
             if hybrid.stage in PLANNING_STAGES:
+                # Keep the legacy phase value coherent for plan_only and
+                # phase-guided callers. Free plan_correct does not expose this
+                # value to GPT, but still updates it for archived diagnostics.
+                if waypoints // 50 > start_waypoints // 50:
+                    phase = update_phase(observation, info, waypoints // 50)
                 example = build_input(observation, *controls, "")
                 continue
             if hybrid.stage == "schedule":
