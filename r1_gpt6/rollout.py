@@ -118,7 +118,11 @@ def main():
             ),
         )
         if uses_gpt:
-            instructions = GENERATION_INSTRUCTIONS if generates else INSTRUCTIONS
+            if not generates and args.stage in ("correct", "plan_correct", "schedule"):
+                from .robofactory.adaptive import INSTRUCTIONS as ADAPTIVE_INSTRUCTIONS
+                instructions = ADAPTIVE_INSTRUCTIONS
+            else:
+                instructions = GENERATION_INSTRUCTIONS if generates else INSTRUCTIONS
             if args.stage == "plan_only":
                 instructions = (
                     "On PLAN choose the two R1 instructions from the supplied vocabulary based on observations. "
@@ -129,7 +133,7 @@ def main():
                 instructions = (
                     "Alternate PLAN and REVIEW calls. On PLAN choose the two R1 instructions from "
                     "the supplied vocabulary based on observations. Respond only with the plan schema. "
-                    "The following action review rules apply only on REVIEW calls.\n" + INSTRUCTIONS
+                    "The following action review rules apply only on REVIEW calls.\n" + instructions
                 )
             timeout = GENERATION_TIMEOUT if generates else 300
             if args.reviewer == "api":

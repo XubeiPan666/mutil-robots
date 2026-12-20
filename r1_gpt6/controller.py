@@ -6,7 +6,7 @@ import uuid
 import numpy as np
 
 from .kinematics import RobotArm
-from .reviewer import png
+from .reviewer import png, review_prompt
 from .upstream.action_edit_kinematics import edited_targets, pose
 from .upstream.gate_assessment import validate_assessment
 from .upstream.validation import validate_response
@@ -103,6 +103,11 @@ class Coordinator:
         self.prefix = prefix
         self.condition = condition
         self.release_policy = release_policy
+        # New ACG runs use the same per-arm adaptive review contract as
+        # RoboFactory. Legacy observe, plan-only and matched50 runs keep their
+        # old contract so their archived outputs remain readable.
+        self.adaptive_schema = (stage in ("correct", "plan_correct", "schedule")
+                                and release_policy != "matched50")
         self.task = "stack_cubes"
         self.seed = seed
         self.arm_factory = arm_factory
@@ -186,7 +191,7 @@ class Coordinator:
         request = dict(
             request_id=uuid.uuid4().hex,
             step_id=self.index,
-            stage=self.stage,
+            stage="plan_correct" if self.adaptive_schema else self.stage,
             task=self.task.replace("_", " "),
             condition=self.condition,
             seed=self.seed,
@@ -197,6 +202,7 @@ class Coordinator:
             remaining_waypoints=remaining,
             step_limits={"student": h, "edit": min(5, h), "eef": min(5, h)},
             arm_ids={"left": "panda-0", "right": "panda-1"},
+            arm_order=["left", "right"],
             instructions={"left": left.strip(), "right": right.strip()},
             sim_step=sim_step,
             max_sim_steps=max_sim_steps,
@@ -213,6 +219,8 @@ class Coordinator:
             cap = min(50, remaining, len(candidate))
             request.update(release_policy=self.release_policy, prefix_cap=cap,
                            step_limits=dict(student=cap, edit=cap, eef=cap))
+        if self.adaptive_schema:
+            request["release_policy"] = "adaptive"
         for i, name in enumerate(ARMS):
             request["current_state"][name] = arms[i].q.tolist()
             request["previous_gripper_command"][name] = float(example[f"gripper_position_agent{i}"])
@@ -226,9 +234,18 @@ class Coordinator:
         np.save(folder / "r1.npy", candidate)
         payload = {"previous_" + k: v for k, v in self.previous_images.items()}
         payload.update({"current_" + k: v for k, v in images.items()})
-        decision = self.reviewer.review(request, payload)
+        if self.adaptive_schema:
+            from .robofactory import adaptive
+            decision = self.reviewer.review_content(
+                review_prompt(request), payload, adaptive.schema(request))
+            selected, self.corrections = adaptive.select(
+                request, decision, candidate.reshape(50, 2, 8), arms)
+            selected = selected.reshape(len(selected), 16)
+            self.next_phase = phase
+        else:
+            decision = self.reviewer.review(request, payload)
+            selected, self.next_phase, self.corrections = apply_decision(request, decision, candidate, arms)
         write_json(folder / "review.json", decision)
-        selected, self.next_phase, self.corrections = apply_decision(request, decision, candidate, arms)
         self.selected = selected
         if not self.corrections:
             np.save(folder / "selected.npy", selected)
@@ -240,7 +257,8 @@ class Coordinator:
             review=decision,
             selected_steps=len(selected),
             source=self.stage,
-            review_mode=decision["mode"],
+            review_mode=(decision.get("mode") or
+                         {name: action["mode"] for name, action in decision.get("arms", {}).items()}),
         )
         self.previous_images = images
         self.index += 1
