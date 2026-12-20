@@ -251,7 +251,7 @@ def test_acg_correct_uses_adaptive_per_arm_schema(tmp_path):
             assert schema["properties"]["steps"]["maximum"] == 50
             assert set(schema["properties"]["arms"]["properties"]) == {"left", "right"}
             assert len(images) == 3
-            edit = dict(delta_position=[0.2, 0, 0], delta_rotation_vector=[0, 0, 1], gripper="keep")
+            edit = dict(delta_position=[0.02, 0, 0], delta_rotation_vector=[0, 0, 0.1], gripper="keep")
             target = dict(position=[0, 0, 0], quaternion_wxyz=[1, 0, 0, 0], gripper_closed=False)
             return dict(
                 request_id=req["request_id"], steps=4, reason="left proposal needs a visible correction",
