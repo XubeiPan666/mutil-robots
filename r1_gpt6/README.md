@@ -119,11 +119,12 @@ label or seed. Future phase instructions are only available in schedule mode.
 The branch `research/acg-adapter-from-rf11-high` starts from the protected
 RoboFactory high-precision commit. Its ACG entry point remains
 `r1_gpt6.rollout`, so ACG task and condition arguments keep their original
-names. For `correct`, `plan_correct`, and `schedule`, the review request uses
+names. For `correct` and `plan_correct`, the review request uses
 the same per-arm adaptive contract as the high-precision RoboFactory rollout.
 GPT reviews the complete 50-point R1 proposal, chooses per-arm `student`,
 `edit`, or `eef`, and selects the number of control points for this turn.
-Legacy observe, plan-only, and matched50 runs retain their original contract.
+Legacy observe, schedule, plan-only, and matched50 runs retain their original
+contract.
 
 To match the fixed release length from the earlier Stack Cubes experiment,
 add `--release-policy matched50` to a `--stage correct` rollout for any task.

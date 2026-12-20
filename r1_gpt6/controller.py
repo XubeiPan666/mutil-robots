@@ -6,7 +6,7 @@ import uuid
 import numpy as np
 
 from .kinematics import RobotArm
-from .reviewer import png, review_prompt
+from .reviewer import png
 from .upstream.action_edit_kinematics import edited_targets, pose
 from .upstream.gate_assessment import validate_assessment
 from .upstream.validation import validate_response
@@ -106,7 +106,7 @@ class Coordinator:
         # New ACG runs use the same per-arm adaptive review contract as
         # RoboFactory. Legacy observe, plan-only and matched50 runs keep their
         # old contract so their archived outputs remain readable.
-        self.adaptive_schema = (stage in ("correct", "plan_correct", "schedule")
+        self.adaptive_schema = (stage in ("correct", "plan_correct")
                                 and release_policy != "matched50")
         self.task = "stack_cubes"
         self.seed = seed
@@ -186,7 +186,7 @@ class Coordinator:
         if self.stage != "plan_correct":
             folder.mkdir()
         arms = [self.arm_factory(planner.planner[i], planner.env_agent[i]) for i in range(2)]
-        h = min(15, remaining, len(candidate))
+        h = min(50, remaining, len(candidate)) if self.adaptive_schema else min(15, remaining, len(candidate))
         left, right = example["task"].split("|", 1)
         request = dict(
             request_id=uuid.uuid4().hex,
@@ -237,7 +237,8 @@ class Coordinator:
         if self.adaptive_schema:
             from .robofactory import adaptive
             decision = self.reviewer.review_content(
-                review_prompt(request), payload, adaptive.schema(request))
+                json.dumps(request, ensure_ascii=False, allow_nan=False),
+                payload, adaptive.schema(request))
             selected, self.corrections = adaptive.select(
                 request, decision, candidate.reshape(50, 2, 8), arms)
             selected = selected.reshape(len(selected), 16)

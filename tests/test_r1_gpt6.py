@@ -145,7 +145,7 @@ def test_composed_r1_http_review_and_actions(stage, tmp_path):
     control = Coordinator(stage, review, tmp_path, 5, "indomain", 1000, FakeArm)
     # This test preserves the legacy global-mode contract. The production
     # correct path uses the adaptive per-arm contract tested below.
-    if stage == "correct":
+    if stage in ("correct", "plan_correct"):
         control.adaptive_schema = False
     planner = SimpleNamespace(planner=[0, 1], env_agent=[0, 1])
     for index in range(2):
@@ -246,7 +246,7 @@ def test_acg_correct_uses_adaptive_per_arm_schema(tmp_path):
     class AdaptiveReview:
         def review_content(self, prompt, images, schema):
             import json as codec
-            req = codec.loads(prompt.split("\n", 1)[1])
+            req = codec.loads(prompt)
             assert req["arm_order"] == ["left", "right"]
             assert schema["properties"]["steps"]["maximum"] == 50
             assert set(schema["properties"]["arms"]["properties"]) == {"left", "right"}
