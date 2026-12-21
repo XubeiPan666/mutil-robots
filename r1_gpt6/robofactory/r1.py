@@ -6,6 +6,7 @@ import numpy as np
 from ..controller import write_json
 from .phases import CONTROLLERS
 from .tasks import TASKS
+from .uncertainty import GATED, HYBRIDS, JOINT, SAMPLES, draw_ids
 from .wrist_camera import camera_names
 
 
@@ -26,6 +27,19 @@ def frames(obs, n):
     return np.stack([obs["sensor_data"][name]["rgb"][0].cpu().numpy() for name in views])
 
 
+def infer(session, args, state, cameras, prompts, draw):
+    payload = io.BytesIO()
+    np.savez(payload, states=state, cameras=cameras, prompts=prompts,
+             seed=args.seed, decision=draw)
+    response = session.post(f"http://127.0.0.1:{args.r1_port}/infer", data=payload.getvalue(), timeout=300)
+    response.raise_for_status()
+    result = response.json()
+    chunk = np.asarray(result["actions"], dtype=np.float32)
+    if chunk.shape != (50, n, 8) or not np.isfinite(chunk).all():
+        raise ValueError("Invalid action response")
+    return chunk, result["checkpoint"]
+
+
 def run_r1(env, args, writer, reviewer=None, *, limit):
     import requests
 
@@ -39,7 +53,8 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             raise ValueError("Expected fixed and ACG wrist views at 320x240")
     state = proprio(obs, names)
     hybrid = None
-    if args.r1_controller in ("plan_correct", "adaptive", "joint"):
+    gated = args.r1_controller in GATED
+    if args.r1_controller in HYBRIDS:
         from robofactory.planner.motionplanner import PandaArmMotionPlanningSolver
         from .hybrid import Hybrid
 
@@ -47,7 +62,7 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
         solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                               base_pose=[a.robot.pose for a in agents])
         hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
-                        dynamic=args.r1_controller == "adaptive", joint=args.r1_controller == "joint")
+                        dynamic=args.r1_controller != "plan_correct", joint=args.r1_controller in JOINT)
     else:
         controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
@@ -59,19 +74,18 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             folder.mkdir()
             prompts = hybrid.plan(folder, obs, steps, calls) if hybrid else controller.phase["prompts"]
             # One optional skill change. Reuse the observation, decision seed and
-            # control budget, and never send an unreviewed proposal to env.step.
+            # control budget. A skill change always requires a new review.
+            cameras = frames(obs, n)
             for after_switch in (False, True):
-                payload = io.BytesIO()
-                np.savez(payload, states=state, cameras=frames(obs, n), prompts=prompts,
-                         seed=args.seed, decision=calls)
-                response = session.post(f"http://127.0.0.1:{args.r1_port}/infer", data=payload.getvalue(), timeout=300)
-                response.raise_for_status()
-                result = response.json()
-                chunk = np.asarray(result["actions"], dtype=np.float32)
-                if chunk.shape != (50, n, 8) or not np.isfinite(chunk).all():
-                    raise ValueError("Invalid action response")
-                selected = (hybrid.review(chunk, after_switch=after_switch)
-                            if hybrid else chunk[:args.r1_prefix])
+                draws = draw_ids(calls) if gated else [calls]
+                samples = []
+                for draw in draws:
+                    chunk, checkpoint = infer(session, args, state, cameras, prompts, draw)
+                    samples.append(chunk)
+                if gated:
+                    chunk, selected = hybrid.screen(np.stack(samples), after_switch=after_switch)
+                else:
+                    selected = hybrid.review(chunk, after_switch=after_switch) if hybrid else chunk[:args.r1_prefix]
                 if selected is not None:
                     break
                 np.save(folder / "discarded_prediction.npy", chunk)
@@ -117,10 +131,13 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             if transition:
                 print(f"step {steps}: {transition} -> phase {controller.index+1}", flush=True)
     if hybrid:
+        metrics = hybrid.metrics(calls)
+        if gated:
+            metrics.update(samples_per_proposal=SAMPLES, skipped_reviews=hybrid.skips, local_steps=hybrid.local_steps)
         return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
-                    decisions=calls, r1_predictions=(calls + hybrid.switches)*n, checkpoint=result["checkpoint"],
+                    decisions=calls, r1_predictions=(calls + hybrid.switches)*n*len(draws), checkpoint=checkpoint,
                     prefix=None if hybrid.dynamic else 50,
-                    **hybrid.metrics(calls))
+                    **metrics)
     return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
                 calls=0, retries=0, wait_s=0., tokens=None, decisions=calls, r1_predictions=calls*n,
-                last_phase=controller.index+1, checkpoint=result["checkpoint"], prefix=args.r1_prefix)
+                last_phase=controller.index+1, checkpoint=checkpoint, prefix=args.r1_prefix)

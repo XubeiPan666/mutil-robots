@@ -9,7 +9,7 @@ from ..controller import apply_decision, write_json
 from ..kinematics import RobotArm, pose
 from ..reviewer import decision_schema, png, review_prompt
 from ..upstream.gate_assessment import GATE_INSTRUCTION
-from . import adaptive
+from . import adaptive, uncertainty
 from .phases import PLAN
 from .tasks import TASKS
 
@@ -73,6 +73,7 @@ class Hybrid:
     def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False):
         self.joint = joint
         self.switches = 0
+        self.skips = self.consecutive_skips = self.local_steps = 0
         dynamic = dynamic or joint
         self.dynamic = dynamic
         self.technique = adaptive.SKILLS[task] if dynamic else None
@@ -132,6 +133,30 @@ class Hybrid:
             raise ValueError("Invalid GPT plan")
         self.prompts = {k: plan[k] for k in self.names}
         return list(self.prompts.values())
+
+    def screen(self, samples, *, after_switch=False):
+        force = None
+        if not self.previous:
+            force = "first"
+        elif after_switch or self.prompts != self.previous["instructions"]:
+            force = "new_skill"
+        elif self.consecutive_skips >= uncertainty.MAX_SKIPS:
+            force = "periodic"
+        result = uncertainty.gate(samples, self.arms, self.last_grip, self.state["remaining_sim_steps"], force=force)
+        prefix = "switched_" if after_switch else ""
+        np.save(self.folder / (prefix + "samples.npy"), samples)
+        write_json(self.folder / (prefix + "gate.json"), result)
+        chunk = samples[result["draw"]]
+        if not result["skip_steps"]:
+            self.consecutive_skips = 0
+            return chunk, self.review(chunk, after_switch=after_switch)
+        self.skips += 1
+        self.consecutive_skips += 1
+        self.corrections = {}
+        self.previous = dict(instructions=self.prompts, current_state=self.state["current_state"],
+                             current_eef=self.state["current_eef"], review=None,
+                             consensus_steps=result["skip_steps"])
+        return chunk, chunk[:result["skip_steps"]]
 
     def review(self, chunk, *, after_switch=False):
         """None discards the proposal and requires fresh inference at the same observation."""
@@ -203,7 +228,11 @@ class Hybrid:
                 target[i, :7] = arm.bounded_step(goals[index], state[i, :7])
 
     def record(self, actions, record):
-        if self.dynamic:
+        if self.dynamic and self.previous["review"] is None:
+            self.local_steps += len(actions)
+            record.update(requested_steps=self.previous["consensus_steps"], executed_steps=len(actions),
+                          modes={k: "r1_consensus" for k in self.names})
+        elif self.dynamic:
             review = self.previous["review"]
             record.update(requested_steps=review["steps"], executed_steps=len(actions),
                           modes={k: v["mode"] for k, v in review["arms"].items()})
@@ -212,10 +241,11 @@ class Hybrid:
         np.save(self.folder / "selected.npy", np.stack(actions))
 
     def metrics(self, decisions):
+        reviews = decisions - self.skips
         if self.joint:
-            return dict(calls=self.calls, gpt_plans=1, gpt_reviews=decisions + self.switches,
-                        joint_requests=decisions - 1, skill_switches=self.switches,
-                        executed_reviews=decisions, retries=self.retries, changed_decisions=self.changed,
+            return dict(calls=self.calls, gpt_plans=1, gpt_reviews=reviews + self.switches,
+                        joint_requests=reviews - 1, skill_switches=self.switches,
+                        executed_reviews=reviews, retries=self.retries, changed_decisions=self.changed,
                         wait_s=self.wait, tokens=self.reviewer.rpc.total)
-        return dict(calls=self.calls, gpt_plans=decisions, gpt_reviews=decisions, retries=self.retries,
+        return dict(calls=self.calls, gpt_plans=decisions, gpt_reviews=reviews, retries=self.retries,
                     changed_decisions=self.changed, wait_s=self.wait, tokens=self.reviewer.rpc.total)
