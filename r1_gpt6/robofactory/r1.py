@@ -35,7 +35,7 @@ def infer(session, args, state, cameras, prompts, draw):
     response.raise_for_status()
     result = response.json()
     chunk = np.asarray(result["actions"], dtype=np.float32)
-    if chunk.shape != (50, n, 8) or not np.isfinite(chunk).all():
+    if chunk.shape != (50, len(state), 8) or not np.isfinite(chunk).all():
         raise ValueError("Invalid action response")
     return chunk, result["checkpoint"]
 

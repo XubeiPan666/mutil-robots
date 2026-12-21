@@ -1,3 +1,4 @@
+import io
 import json
 from types import SimpleNamespace
 
@@ -5,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from r1_gpt6.robofactory import hybrid
+from r1_gpt6.robofactory import hybrid, r1
 from r1_gpt6.robofactory.uncertainty import draw_ids, gate
 
 
@@ -93,3 +94,25 @@ def test_independent_noise():
     assert draw_ids(5)[0] == 5
     assert len({tuple(np.random.default_rng([1000, d, arm]).bytes(8))
                 for i in range(2) for d in draw_ids(i) for arm in range(4)}) == 24
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4])
+def test_infer_transport(n):
+    args = SimpleNamespace(seed=1000, r1_port=1234)
+    prompts = ["Wait."] * n
+    cameras = np.zeros((1 if n == 1 else n+1, 240, 320, 3), dtype=np.uint8)
+    state = np.zeros((n, 8))
+    seen = []
+
+    def post(url, data, timeout):
+        with np.load(io.BytesIO(data), allow_pickle=False) as payload:
+            seen.append(int(payload["decision"]))
+            assert list(payload["prompts"]) == prompts and int(payload["seed"]) == 1000
+            assert payload["cameras"].shape == cameras.shape
+        return SimpleNamespace(raise_for_status=lambda: None,
+                               json=lambda: dict(actions=np.ones((50, n, 8)), checkpoint="29999"))
+
+    for draw in draw_ids(2):
+        chunk, path = r1.infer(SimpleNamespace(post=post), args, state, cameras, prompts, draw)
+        assert chunk.shape == (50, n, 8) and path == "29999"
+    assert seen == draw_ids(2)
