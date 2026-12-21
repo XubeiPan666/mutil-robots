@@ -39,7 +39,7 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             raise ValueError("Expected fixed and ACG wrist views at 320x240")
     state = proprio(obs, names)
     hybrid = None
-    if args.r1_controller in ("plan_correct", "adaptive"):
+    if args.r1_controller in ("plan_correct", "adaptive", "joint"):
         from robofactory.planner.motionplanner import PandaArmMotionPlanningSolver
         from .hybrid import Hybrid
 
@@ -47,7 +47,7 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
         solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                               base_pose=[a.robot.pose for a in agents])
         hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
-                        dynamic=args.r1_controller == "adaptive")
+                        dynamic=args.r1_controller == "adaptive", joint=args.r1_controller == "joint")
     else:
         controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
@@ -58,21 +58,31 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             folder = args.output / f"decision_{calls:04d}"
             folder.mkdir()
             prompts = hybrid.plan(folder, obs, steps, calls) if hybrid else controller.phase["prompts"]
-            payload = io.BytesIO()
-            np.savez(payload, states=state, cameras=frames(obs, n), prompts=prompts,
-                     seed=args.seed, decision=calls)
-            response = session.post(f"http://127.0.0.1:{args.r1_port}/infer", data=payload.getvalue(), timeout=300)
-            response.raise_for_status()
-            result = response.json()
-            chunk = np.asarray(result["actions"], dtype=np.float32)
-            if chunk.shape != (50, n, 8) or not np.isfinite(chunk).all():
-                raise ValueError("Invalid action response")
+            # One optional skill change. Reuse the observation, decision seed and
+            # control budget, and never send an unreviewed proposal to env.step.
+            for after_switch in (False, True):
+                payload = io.BytesIO()
+                np.savez(payload, states=state, cameras=frames(obs, n), prompts=prompts,
+                         seed=args.seed, decision=calls)
+                response = session.post(f"http://127.0.0.1:{args.r1_port}/infer", data=payload.getvalue(), timeout=300)
+                response.raise_for_status()
+                result = response.json()
+                chunk = np.asarray(result["actions"], dtype=np.float32)
+                if chunk.shape != (50, n, 8) or not np.isfinite(chunk).all():
+                    raise ValueError("Invalid action response")
+                selected = (hybrid.review(chunk, after_switch=after_switch)
+                            if hybrid else chunk[:args.r1_prefix])
+                if selected is not None:
+                    break
+                np.save(folder / "discarded_prediction.npy", chunk)
+                prompts = [hybrid.prompts[k] for k in names]
+            else:
+                raise RuntimeError("Missing review after skill switch")
             calls += 1
             record = dict(phase=None if hybrid else controller.index+1, prompts=prompts,
                           state=state.tolist(), start=steps)
             np.save(folder / "prediction.npy", chunk)
             widths = []
-            selected = hybrid.review(chunk) if hybrid else chunk[:args.r1_prefix]
             issued = []
             for index, target in enumerate(selected):
                 # Each demonstration row is one pd_joint_pos control step.
@@ -108,7 +118,7 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
                 print(f"step {steps}: {transition} -> phase {controller.index+1}", flush=True)
     if hybrid:
         return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,
-                    decisions=calls, r1_predictions=calls*n, checkpoint=result["checkpoint"],
+                    decisions=calls, r1_predictions=(calls + hybrid.switches)*n, checkpoint=result["checkpoint"],
                     prefix=None if hybrid.dynamic else 50,
                     **hybrid.metrics(calls))
     return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,

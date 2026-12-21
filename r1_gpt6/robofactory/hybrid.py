@@ -30,6 +30,31 @@ keep and identity quaternion. Always return nonempty reasons and evidence.
 """
 
 
+JOINT_INSTRUCTIONS = """Do not use tools. PLAN once at the initial observation. Select one listed
+instruction per arm using only the public goal, robot measurements and RGB. Use skill_guidance.
+head_camera_agentN corresponds to panda-N. REVIEW evaluates a fresh proposal after PLAN or a skill
+switch. JOINT evaluates a proposal made with the last executed skills at a NEW observation.
+On JOINT first check if each assigned skill is still appropriate given the observed outcome.
+Return decision.kind=switch and a full set of listed instructions if a skill needs changing
+(e.g. a verified completion or a lost grasp requiring a different skill). Change at least one
+instruction. Nothing executes on switch. R1 will predict again at this same observation and
+you must REVIEW the new proposal before execution. Do not switch just to fix poor motion.
+Otherwise return decision.kind=execute and review the supplied proposal now.
+On REVIEW and on JOINT execute, assess the full 50-point proposal per arm. Keep the current
+assignments for this execution. The following action rules apply only when reviewing actions.
+""" + GATE_INSTRUCTION + adaptive.ACTION_RULES
+
+
+def joint_schema(req):
+    execute = adaptive.schema(req)
+    switch = plan_schema(req["choices"], req["request_id"])
+    for variant, kind in ((execute, "execute"), (switch, "switch")):
+        variant["properties"]["kind"] = dict(type="string", enum=[kind])
+        variant["required"].append("kind")
+    return dict(type="object", additionalProperties=False, required=["decision"],
+                properties=dict(decision=dict(anyOf=[execute, switch])))
+
+
 def choices(task):
     # No transitions, durations, demonstration phase IDs or future instructions.
     return {f"panda-{i}": sorted({phase["prompts"][i] for phase in PLAN[task]})
@@ -43,7 +68,10 @@ def plan_schema(options, request_id):
 
 
 class Hybrid:
-    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False):
+    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False):
+        self.joint = joint
+        self.switches = 0
+        dynamic = dynamic or joint
         self.dynamic = dynamic
         self.technique = adaptive.SKILLS[task] if dynamic else None
         self.reviewer = reviewer
@@ -90,6 +118,9 @@ class Hybrid:
         )
         if self.dynamic:
             self.state["skill_guidance"] = self.technique
+        if self.joint and index > 0:
+            write_json(folder / "plan.json", dict(self.prompts, source="carry"))
+            return [self.prompts[k] for k in self.names]
         rid = uuid.uuid4().hex
         req = dict(self.state, request_id=rid, operation="PLAN", choices=self.options)
         write_json(folder / "plan_request.json", req)
@@ -100,7 +131,9 @@ class Hybrid:
         self.prompts = {k: plan[k] for k in self.names}
         return list(self.prompts.values())
 
-    def review(self, chunk):
+    def review(self, chunk, *, after_switch=False):
+        """None discards the proposal and requires fresh inference at the same observation."""
+        joint = self.joint and self.state["step_id"] > 0 and not after_switch
         cap = min(50, self.state["remaining_sim_steps"])
         req = dict(self.state, request_id=uuid.uuid4().hex, stage="plan_correct", instructions=self.prompts,
                    release_policy="matched50", prefix_cap=cap, remaining_waypoints=self.state["remaining_sim_steps"],
@@ -108,16 +141,35 @@ class Hybrid:
                                            enumerate(zip(self.names, self.arms))})
         if self.dynamic:
             req.update(operation="REVIEW", release_policy="adaptive")
+            if joint:
+                req.update(operation="JOINT", choices=self.options)
             prompt = json.dumps(req, allow_nan=False)
-            schema = adaptive.schema(req)
+            schema = joint_schema(req) if joint else adaptive.schema(req)
         else:
             prompt = review_prompt(req)
             schema = decision_schema(req, arm_names=self.names)
         write_json(self.folder / "request.json", req)
         images = self.images
         for attempt in range(3):
-            reply = self.ask(prompt, images, schema)
+            raw = self.ask(prompt, images, schema)
             try:
+                reply = raw["decision"] if joint else raw
+                if joint:
+                    if reply["request_id"] != req["request_id"]:
+                        raise ValueError("Stale joint decision")
+                    if reply["kind"] == "switch":
+                        new = {k: reply[k] for k in self.names}
+                        if new == self.prompts or any(new[k] not in self.options[k] for k in self.names):
+                            raise ValueError("Switch must change a skill and use only listed instructions")
+                        if not isinstance(reply["reason"], str) or not reply["reason"].strip():
+                            raise ValueError("Switch requires a reason")
+                        write_json(self.folder / "switch.json", reply)
+                        (self.folder / "request.json").rename(self.folder / "discarded_request.json")
+                        self.prompts = new
+                        self.switches += 1
+                        return None
+                    if reply["kind"] != "execute":
+                        raise ValueError("Expected switch or execute")
                 if self.dynamic:
                     selected, corrections = adaptive.select(req, reply, chunk, self.arms)
                 else:
@@ -125,11 +177,13 @@ class Hybrid:
                         req, reply, chunk.reshape(50, -1), self.arms, arm_names=self.names)
                 break
             except (ValueError, KeyError, TypeError) as exc:
-                write_json(self.folder / f"invalid_{attempt}.json", dict(error=str(exc), response=reply))
+                prefix = "invalid_joint" if joint else "invalid"
+                write_json(self.folder / f"{prefix}_{attempt}.json", dict(error=str(exc), response=raw))
                 if attempt == 2:
                     raise
                 self.retries += 1
-                prompt = f"REVIEW validation failed: {exc}. Nothing executed. Correct the same review."
+                operation = "JOINT" if joint else "REVIEW"
+                prompt = f"{operation} validation failed: {exc}. Nothing executed. Correct the same review."
                 images = {}
         write_json(self.folder / "review.json", reply)
         self.previous = dict(instructions=self.prompts, current_state=req["current_state"],
@@ -153,5 +207,10 @@ class Hybrid:
         np.save(self.folder / "selected.npy", np.stack(actions))
 
     def metrics(self, decisions):
+        if self.joint:
+            return dict(calls=self.calls, gpt_plans=1, gpt_reviews=decisions + self.switches,
+                        joint_requests=decisions - 1, skill_switches=self.switches,
+                        executed_reviews=decisions, retries=self.retries, changed_decisions=self.changed,
+                        wait_s=self.wait, tokens=self.reviewer.rpc.total)
         return dict(calls=self.calls, gpt_plans=decisions, gpt_reviews=decisions, retries=self.retries,
                     changed_decisions=self.changed, wait_s=self.wait, tokens=self.reviewer.rpc.total)

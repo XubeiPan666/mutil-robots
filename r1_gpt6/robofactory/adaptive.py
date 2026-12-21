@@ -39,11 +39,12 @@ SKILLS = {
                             "next arm and retreats before the next pickup. Arm 0 finishes on the mark.",
 }
 
-INSTRUCTIONS = """Alternate PLAN and REVIEW. Do not use tools. On PLAN select one listed atomic
+_INTRO = """Alternate PLAN and REVIEW. Do not use tools. On PLAN select one listed atomic
 instruction per arm from the public goal, robot measurements, RGB and previous execution.
 Use the task technique as guidance. head_camera_agentN corresponds to panda-N.
 On REVIEW assess the full 50-point proposal per arm. Keep the PLAN assignments this turn.
-""" + GATE_INSTRUCTION + """
+"""
+ACTION_RULES = """
 Choose ONE shared steps count from 1 through prefix_cap. Each step is one control tick
 for all arms. Choose long prefixes for clear free motion, short ones to verify grasps,
 releases, obstacles or handoffs. Respect existing progress. Report visible reasons.
@@ -63,6 +64,9 @@ steps). E.g. 8,12,24 tracks approach for 8 ticks, close for 4, lift for 12.
 Allow settling and maintain grip while lifting. All Cartesian corrections use
 bounded tracking (up to 2 cm, 0.1 rad and 0.05 rad/joint per tick). Reobserve after steps.
 """
+
+
+INSTRUCTIONS = _INTRO + GATE_INSTRUCTION + ACTION_RULES
 
 
 def _object(**fields):
