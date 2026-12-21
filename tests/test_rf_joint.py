@@ -29,9 +29,9 @@ def test_joint_review(task, monkeypatch, tmp_path):
             if req["operation"] == "JOINT":
                 assert req["choices"] == options and req["instructions"] == old
                 assert req["previous"]["execution"]["issued_grippers"]
-                assert len(schema["properties"]["decision"]["anyOf"]) == 2
+                assert len(schema["properties"]["review"]["anyOf"]) == 2
                 if req["step_id"] == 2 and old != new:
-                    return dict(decision=dict(kind="switch", request_id=rid, reason="done", **new))
+                    return dict(request_id=rid, reason="done", review=None, **new)
             status = "progressing" if req["step_id"] else "not_started"
             assessment = dict(task_progress=dict(verified_completed=[], currently_attempting="move", remaining=[]),
                               current_subgoal="move", execution_status=status, execution_evidence="ok",
@@ -40,7 +40,8 @@ def test_joint_review(task, monkeypatch, tmp_path):
             reply = dict(request_id=rid, steps=1, reason="ok", assessment=assessment,
                          arms={k: dict(mode="student") for k in names})
             if req["operation"] == "JOINT":
-                return dict(decision=dict(kind="execute", **reply))
+                del reply["request_id"]
+                return dict(request_id=rid, reason="continue", review=reply, **old)
             assert req["instructions"] == (new if req["step_id"] else old)
             return reply
 
@@ -76,10 +77,10 @@ def test_reject_unchanged_switch(tmp_path, monkeypatch):
     ctrl.prompts = {names[0]: ctrl.options[names[0]][0]}
 
     def unchanged(text, images, schema):
-        rid = schema["properties"]["decision"]["anyOf"][1]["properties"]["request_id"]["enum"][0]
-        return dict(decision=dict(request_id=rid, kind="switch", reason="again", **ctrl.prompts))
+        rid = schema["properties"]["request_id"]["enum"][0]
+        return dict(request_id=rid, reason="again", review=None, **ctrl.prompts)
 
     monkeypatch.setattr(ctrl, "ask", unchanged)
-    with pytest.raises(ValueError, match="must change"):
+    with pytest.raises(ValueError, match="Unchanged skills"):
         ctrl.review(np.zeros((50, 1, 8)))
     assert ctrl.retries == 2 and not (tmp_path / "review.json").exists()

@@ -34,25 +34,27 @@ JOINT_INSTRUCTIONS = """Do not use tools. PLAN once at the initial observation. 
 instruction per arm using only the public goal, robot measurements and RGB. Use skill_guidance.
 head_camera_agentN corresponds to panda-N. REVIEW evaluates a fresh proposal after PLAN or a skill
 switch. JOINT evaluates a proposal made with the last executed skills at a NEW observation.
-On JOINT first check if each assigned skill is still appropriate given the observed outcome.
-Return decision.kind=switch and a full set of listed instructions if a skill needs changing
-(e.g. a verified completion or a lost grasp requiring a different skill). Change at least one
-instruction. Nothing executes on switch. R1 will predict again at this same observation and
-you must REVIEW the new proposal before execution. Do not switch just to fix poor motion.
-Otherwise return decision.kind=execute and review the supplied proposal now.
-On REVIEW and on JOINT execute, assess the full 50-point proposal per arm. Keep the current
+On JOINT select the best current atomic instruction for EACH arm from choices, exactly as
+in PLAN. Use the observed outcome and goal to decide. The candidate was predicted using the
+previous skills, which may be obsolete. Explicitly name the desired skill for every arm.
+If ANY chosen instruction differs from instructions, set review=null. The stale proposal
+will be discarded. R1 predicts again with your choices at the SAME observation, then you
+will REVIEW the new proposal before execution. Do not change skills just to fix poor motion.
+If ALL chosen instructions match instructions, provide a complete review now. On REVIEW
+and when filling the JOINT review, assess all 50 points per arm. Keep the current
 assignments for this execution. The following action rules apply only when reviewing actions.
 """ + GATE_INSTRUCTION + adaptive.ACTION_RULES
 
 
 def joint_schema(req):
-    execute = adaptive.schema(req)
-    switch = plan_schema(req["choices"], req["request_id"])
-    for variant, kind in ((execute, "execute"), (switch, "switch")):
-        variant["properties"]["kind"] = dict(type="string", enum=[kind])
-        variant["required"].append("kind")
-    return dict(type="object", additionalProperties=False, required=["decision"],
-                properties=dict(decision=dict(anyOf=[execute, switch])))
+    # Make the actual per-arm choices authoritative. Never infer a switch from free text.
+    result = plan_schema(req["choices"], req["request_id"])
+    review = adaptive.schema(req)
+    del review["properties"]["request_id"]
+    review["required"].remove("request_id")
+    result["properties"]["review"] = dict(anyOf=[dict(type="null"), review])
+    result["required"].append("review")
+    return result
 
 
 def choices(task):
@@ -153,23 +155,26 @@ class Hybrid:
         for attempt in range(3):
             raw = self.ask(prompt, images, schema)
             try:
-                reply = raw["decision"] if joint else raw
+                reply = raw
                 if joint:
-                    if reply["request_id"] != req["request_id"]:
+                    if raw["request_id"] != req["request_id"]:
                         raise ValueError("Stale joint decision")
-                    if reply["kind"] == "switch":
-                        new = {k: reply[k] for k in self.names}
-                        if new == self.prompts or any(new[k] not in self.options[k] for k in self.names):
-                            raise ValueError("Switch must change a skill and use only listed instructions")
-                        if not isinstance(reply["reason"], str) or not reply["reason"].strip():
-                            raise ValueError("Switch requires a reason")
-                        write_json(self.folder / "switch.json", reply)
+                    new = {k: raw[k] for k in self.names}
+                    if any(new[k] not in self.options[k] for k in self.names):
+                        raise ValueError("Choose only listed instructions")
+                    if not isinstance(raw["reason"], str) or not raw["reason"].strip():
+                        raise ValueError("Explain the skill selection")
+                    if new != self.prompts:
+                        # Even if a review was included, it cannot authorize stale actions.
+                        write_json(self.folder / "switch.json", raw)
                         (self.folder / "request.json").rename(self.folder / "discarded_request.json")
                         self.prompts = new
                         self.switches += 1
                         return None
-                    if reply["kind"] != "execute":
-                        raise ValueError("Expected switch or execute")
+                    if not isinstance(raw["review"], dict):
+                        raise ValueError("Unchanged skills require a complete review")
+                    write_json(self.folder / "joint.json", raw)
+                    reply = dict(raw["review"], request_id=raw["request_id"])
                 if self.dynamic:
                     selected, corrections = adaptive.select(req, reply, chunk, self.arms)
                 else:
