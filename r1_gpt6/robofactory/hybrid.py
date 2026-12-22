@@ -33,7 +33,7 @@ keep and identity quaternion. Always return nonempty reasons and evidence.
 """
 
 
-JOINT_INSTRUCTIONS = """Do not use tools. PLAN once at the initial observation. Select one listed
+_JOINT_BASE = """Do not use tools. PLAN once at the initial observation. Select one listed
 instruction per arm using only the public goal, robot measurements and RGB. Use skill_guidance.
 head_camera_agentN corresponds to panda-N. REVIEW evaluates a fresh proposal after PLAN or a skill
 switch. JOINT evaluates a proposal made with the last executed skills at a NEW observation.
@@ -46,7 +46,9 @@ will REVIEW the new proposal before execution. Do not change skills just to fix 
 If ALL chosen instructions match instructions, provide a complete review now. On REVIEW
 and when filling the JOINT review, assess all 50 points per arm. Keep the current
 assignments for this execution. The following action rules apply only when reviewing actions.
-""" + GATE_INSTRUCTION + adaptive.ACTION_RULES
+""" + GATE_INSTRUCTION
+JOINT_INSTRUCTIONS = _JOINT_BASE + adaptive.ACTION_RULES
+FIXED_JOINT_INSTRUCTIONS = _JOINT_BASE + adaptive.FIXED_ACTION_RULES
 
 
 def joint_schema(req):
@@ -74,8 +76,9 @@ def plan_schema(options, request_id):
 
 class Hybrid:
     def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False,
-                 risk=False, semantic=False, temporal=False):
+                 risk=False, semantic=False, temporal=False, fixed50=False):
         self.joint = joint
+        self.fixed50 = fixed50
         self.semantic = SemanticGate(names) if semantic else None
         if temporal:
             self.semantic = TemporalGate(names)
@@ -180,7 +183,7 @@ class Hybrid:
                    student_eef_trajectory={k: a.preview(chunk[:, i, :]) for i, (k, a) in
                                            enumerate(zip(self.names, self.arms))})
         if self.dynamic:
-            req.update(operation="REVIEW", release_policy="adaptive")
+            req.update(operation="REVIEW", release_policy="fixed50" if self.fixed50 else "adaptive")
             if self.risk:
                 req.update(risk_adaptive=True, gripper_alert=self.risk.alert)
             if isinstance(self.semantic, TemporalGate):

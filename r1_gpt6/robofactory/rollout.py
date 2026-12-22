@@ -18,7 +18,7 @@ from .tasks import TASKS
 from .phases import CONTROLLERS
 from .serve_r1 import CONFIG as R1_CONFIG
 from . import risk, semantic, temporal
-from .uncertainty import CONTEXT, GATED, HYBRIDS, JOINT
+from .uncertainty import CONTEXT, FIXED_JOINT, GATED, HYBRIDS, JOINT
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
 RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
@@ -249,6 +249,8 @@ def main():
         if hybrid:
             meta.update(policy=R1_CONFIG, controller=args.r1_controller,
                         release_policy="adaptive" if dynamic else "matched50", reviewer_backend="codex")
+            if args.r1_controller == FIXED_JOINT:
+                meta["release_policy"] = "fixed50"
         else:
             meta.update(model=R1_CONFIG, effort=None, controller=args.r1_controller)
     if args.max_sim_steps is not None:
@@ -272,7 +274,9 @@ def main():
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
         if hybrid:
-            if args.r1_controller in JOINT:
+            if args.r1_controller == FIXED_JOINT:
+                from .hybrid import FIXED_JOINT_INSTRUCTIONS as INSTRUCTIONS
+            elif args.r1_controller in JOINT:
                 from .hybrid import JOINT_INSTRUCTIONS as INSTRUCTIONS
             elif dynamic:
                 from .adaptive import INSTRUCTIONS

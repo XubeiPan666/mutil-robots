@@ -4,8 +4,9 @@ import numpy as np
 from . import risk as risk_gate, semantic, temporal
 
 GATED = ("adaptive_uncertain", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
-JOINT = ("joint", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
-HYBRIDS = ("plan_correct", "adaptive", "joint", *GATED)
+FIXED_JOINT = "joint_fixed50"
+JOINT = ("joint", FIXED_JOINT, "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
+HYBRIDS = ("plan_correct", "adaptive", "joint", FIXED_JOINT, *GATED)
 SAMPLES = 3
 POSITION_M = .03
 ROTATION_RAD = .20

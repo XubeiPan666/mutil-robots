@@ -22,6 +22,34 @@ def point(end, grip):
     return dict(until_step=end, tcp=[0, 0, .1, 1, 0, 0, 0, grip])
 
 
+@pytest.mark.parametrize("limit", [2500, 13])
+def test_fixed_joint_rejects_short_review_and_preserves_per_arm_edits(limit):
+    n = min(50, limit)
+    names = ["panda-" + str(i) for i in range(4)]
+    pose = dict(position=[0, 0, 0], quaternion_wxyz=[1, 0, 0, 0], gripper_closed=False)
+    req = dict(request_id="id", step_id=0, arm_order=names, prefix_cap=n, remaining_sim_steps=limit,
+               release_policy="fixed50", current_eef=dict.fromkeys(names, pose),
+               student_eef_trajectory={k: [pose] * 50 for k in names})
+    reply = dict(request_id="id", steps=n, assessment=assessment(), reason="repair", arms={
+        names[0]: dict(mode="student"),
+        names[1]: dict(mode="edit", correct_steps=5, edit=dict(
+            delta_position=[.03, 0, 0], delta_rotation_vector=[0, 0, 0], gripper="open")),
+        names[2]: dict(mode="eef", correct_steps=n, target=dict(pose, gripper_closed=True)),
+        names[3]: dict(mode="generate", points=[point(3, 1), point(n, -1)]),
+    })
+    chunk = np.zeros((50, 4, 8))
+    for invalid in (n - 1, n + 1):
+        with pytest.raises(ValueError, match="exactly"):
+            adaptive.select(req, dict(reply, steps=invalid), chunk, [None] * 4)
+    selected, corrections = adaptive.select(req, reply, chunk, [None] * 4)
+    assert selected.shape == (n, 4, 8)
+    assert [len(corrections[i][1]) for i in (1, 2, 3)] == [5, n, n]
+    assert not selected[:, 0].any() and not selected[5:, 1].any()
+    reply["arms"][names[3]]["points"][-1]["until_step"] -= 1
+    with pytest.raises(ValueError, match="Last until_step"):
+        adaptive.select(req, reply, chunk, [None] * 4)
+
+
 @pytest.mark.parametrize("task", TASKS)
 def test_adaptive_loop(task, monkeypatch, tmp_path):
     names = [f"panda-{i}" for i in range(TASKS[task][0])]

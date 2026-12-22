@@ -9,8 +9,10 @@ from r1_gpt6.robofactory import hybrid
 from r1_gpt6.robofactory.tasks import TASKS
 
 
+@pytest.mark.parametrize("fixed50", [False, True])
 @pytest.mark.parametrize("task", TASKS)
-def test_joint_review(task, monkeypatch, tmp_path):
+def test_joint_review(task, monkeypatch, tmp_path, fixed50):
+    steps = 50 if fixed50 else 1
     names = [f"panda-{i}" for i in range(TASKS[task][0])]
     options = hybrid.choices(task)
     old = {k: options[k][0] for k in names}
@@ -26,6 +28,11 @@ def test_joint_review(task, monkeypatch, tmp_path):
             requests.append(req["operation"])
             if req["operation"] == "PLAN":
                 return dict(request_id=rid, reason="begin", **old)
+            assert req["release_policy"] == ("fixed50" if fixed50 else "adaptive")
+            fields = schema["properties"]
+            if req["operation"] == "JOINT":
+                fields = fields["review"]["anyOf"][1]["properties"]
+            assert fields["steps"] == dict(type="integer", minimum=steps, maximum=50)
             if req["operation"] == "JOINT":
                 assert req["choices"] == options and req["instructions"] == old
                 assert req["previous"]["execution"]["issued_grippers"]
@@ -37,7 +44,7 @@ def test_joint_review(task, monkeypatch, tmp_path):
                               current_subgoal="move", execution_status=status, execution_evidence="ok",
                               expected_next_intent="move", predicted_next_intent="move",
                               intent_status="aligned", intent_evidence="aligned")
-            reply = dict(request_id=rid, steps=1, reason="ok", assessment=assessment,
+            reply = dict(request_id=rid, steps=steps, reason="ok", assessment=assessment,
                          arms={k: dict(mode="student") for k in names})
             if req["operation"] == "JOINT":
                 del reply["request_id"]
@@ -47,11 +54,12 @@ def test_joint_review(task, monkeypatch, tmp_path):
 
     arm = SimpleNamespace(measured=np.eye(4), q=np.zeros(9), preview=lambda rows: rows.tolist())
     monkeypatch.setattr(hybrid, "RobotArm", lambda *_: arm)
-    ctrl = hybrid.Hybrid(task, Reviewer(), names, SimpleNamespace(planner=names), names, .05, 4000, joint=True)
+    ctrl = hybrid.Hybrid(task, Reviewer(), names, SimpleNamespace(planner=names), names, .05, 4000,
+                         joint=True, fixed50=fixed50)
     for i in range(3):
         folder = tmp_path / str(i)
         folder.mkdir()
-        assert ctrl.plan(folder, {"sensor_data": {}}, i, i) == list(old.values())
+        assert ctrl.plan(folder, {"sensor_data": {}}, i * steps, i) == list(old.values())
         candidate = np.zeros((50, len(names), 8))
         selected = ctrl.review(candidate)
         if i == 2 and old != new:
@@ -59,6 +67,7 @@ def test_joint_review(task, monkeypatch, tmp_path):
             assert not (folder / "review.json").exists()
             selected = ctrl.review(candidate + 1, after_switch=True)
             assert np.all(selected == 1)
+        assert len(selected) == steps
         ctrl.record(selected, dict(issued_grippers=selected[:, :, 7].tolist()))
     count = int(old != new)
     assert requests == ["PLAN", "REVIEW", "JOINT", "JOINT"] + ["REVIEW"] * count

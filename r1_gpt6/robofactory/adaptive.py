@@ -44,11 +44,19 @@ instruction per arm from the public goal, robot measurements, RGB and previous e
 Use the task technique as guidance. head_camera_agentN corresponds to panda-N.
 On REVIEW assess the full 50-point proposal per arm. Keep the PLAN assignments this turn.
 """
-ACTION_RULES = """
+_DYNAMIC_LENGTH = """
 Choose ONE shared steps count from 1 through prefix_cap. Each step is one control tick
 for all arms. Choose long prefixes for clear free motion, short ones to verify grasps,
 releases, obstacles or handoffs. Respect existing progress. Report visible reasons.
-Choose independently for each arm:
+"""
+_FIXED_LENGTH = """
+For every REVIEW and non-null JOINT review set steps to exactly prefix_cap (50
+shared control ticks, or the remaining episode budget if smaller). No early
+reobservation. Evaluate the entire interval for every arm. For edit/eef check
+the R1 suffix too. For generate cover the whole interval, including any waiting
+or settling, with the final until_step equal to prefix_cap. Report visible reasons.
+"""
+_ARM_RULES = """Choose independently for each arm:
 student: execute the R1 prefix unchanged. Prefer this when aligned.
 edit: ramp a world offset up to 0.05 m and 0.35 rad over correct_steps, optionally
 override gripper immediately. eef: track one absolute pose within the same limits
@@ -60,12 +68,16 @@ offset/pose cannot recover. Never repeat a failed strategy indefinitely. Return 
 student when viable. Provide 1..steps points. Each tcp is [x,y,z,qw,qx,qy,qz,gripper]
 in absolute world metres, unit wxyz, -1 closed to +1 open. Each point is tracked
 through its inclusive until_step (strictly increasing from at least 1, last equals
-steps). E.g. 8,12,24 tracks approach for 8 ticks, close for 4, lift for 12.
+steps). {example}
 Allow settling and maintain grip while lifting. All Cartesian corrections use
 bounded tracking (up to 2 cm, 0.1 rad and 0.05 rad/joint per tick). Reobserve after steps.
 """
 
 
+ACTION_RULES = _DYNAMIC_LENGTH + _ARM_RULES.format(
+    example="E.g. 8,12,24 tracks approach for 8 ticks, close for 4, lift for 12.")
+FIXED_ACTION_RULES = _FIXED_LENGTH + _ARM_RULES.format(
+    example="For example, for 50 ticks use 8,12,50 for approach, close, then lift.")
 INSTRUCTIONS = _INTRO + GATE_INSTRUCTION + ACTION_RULES
 
 
@@ -93,7 +105,8 @@ def schema(req):
         option("eef", correct_steps=count, target=fields["target"]["properties"][name]),
         option("generate", points=dict(type="array", minItems=1, maxItems=cap, items=point)),
     ])
-    return _object(request_id=fields["request_id"], reason=fields["reason"], steps=count,
+    length = dict(count, minimum=cap) if req.get("release_policy") == "fixed50" else count
+    return _object(request_id=fields["request_id"], reason=fields["reason"], steps=length,
                    assessment=fields["assessment"], arms=_object(**dict.fromkeys(req["arm_order"], action)))
 
 
@@ -116,6 +129,10 @@ def generated(points, steps):
 def select(req, reply, chunk, arms):
     names, steps = req["arm_order"], reply["steps"]
     cap = min(50, len(chunk), req["prefix_cap"], req["remaining_sim_steps"])
+    if req.get("release_policy") == "fixed50":
+        required = min(50, req["remaining_sim_steps"])
+        if type(steps) is not int or steps != required or cap != required:
+            raise ValueError(f"Fixed review requires exactly {required} steps")
     if type(steps) is not int or not 1 <= steps <= cap:
         raise ValueError(f"Choose 1..{cap} steps")
     if reply["request_id"] != req["request_id"] or set(reply["arms"]) != set(names):
