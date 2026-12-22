@@ -4,7 +4,7 @@ import io
 import numpy as np
 
 from ..controller import write_json
-from . import semantic
+from . import semantic, temporal
 from .phases import CONTROLLERS
 from .tasks import TASKS
 from .risk import CONTROLLER
@@ -65,7 +65,8 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
                                               base_pose=[a.robot.pose for a in agents])
         hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
                         dynamic=args.r1_controller != "plan_correct", joint=args.r1_controller in JOINT,
-                        risk=args.r1_controller == CONTROLLER, semantic=args.r1_controller == semantic.CONTROLLER)
+                        risk=args.r1_controller == CONTROLLER, semantic=args.r1_controller == semantic.CONTROLLER,
+                        temporal=args.r1_controller == temporal.CONTROLLER)
     else:
         controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:

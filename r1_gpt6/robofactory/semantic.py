@@ -24,6 +24,8 @@ Do not supply these fields on PLAN or when review is null.
 
 
 class SemanticGate:
+    bounds = BOUNDS
+
     def __init__(self, names):
         self.names = names
         self.price = INITIAL
@@ -62,19 +64,21 @@ class SemanticGate:
                     position_mm=spread.tolist(), joint_risk=risk.tolist(), safe_prefix=safe)
 
     def record(self, executed, total_calls, autonomous):
+        if autonomous:
+            self.remaining = [h - executed for h in self.remaining]
+        return dict(self._charge(executed, total_calls), remaining_horizon=self.remaining)
+
+    def _charge(self, executed, total_calls):
         # Charge PLAN, JOINT, fresh REVIEW after switching and any invalid replies
         # once, only after env.step. Transport retries don't produce replies.
         calls = total_calls - self.total_calls
         before = self.price
-        if autonomous:
-            self.remaining = [h - executed for h in self.remaining]
-        self.price = float(np.clip(before + ETA * (calls - CALLS_PER_STEP * executed), *BOUNDS))
+        self.price = float(np.clip(before + ETA * (calls - CALLS_PER_STEP * executed), *self.bounds))
         self.total_calls = total_calls
         self.total_steps += executed
-        return dict(lambda_before=before, lambda_after=self.price, calls=calls,
-                    remaining_horizon=self.remaining, precision=self.precision)
+        return dict(lambda_before=before, lambda_after=self.price, calls=calls, precision=self.precision)
 
     def metrics(self):
-        return dict(lambda_initial=INITIAL, lambda_bounds=BOUNDS, lambda_final=self.price,
+        return dict(lambda_initial=INITIAL, lambda_bounds=self.bounds, lambda_final=self.price,
                     eta=ETA, high_weight=HIGH_WEIGHT, target_calls_per_100=100 * CALLS_PER_STEP,
                     calls_per_100=100 * self.total_calls / self.total_steps if self.total_steps else None)

@@ -17,7 +17,7 @@ from .generate import PROMPT, schema, validate
 from .tasks import TASKS
 from .phases import CONTROLLERS
 from .serve_r1 import CONFIG as R1_CONFIG
-from . import risk, semantic
+from . import risk, semantic, temporal
 from .uncertainty import CONTEXT, GATED, HYBRIDS, JOINT
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
@@ -285,6 +285,8 @@ def main():
                 instructions += risk.INSTRUCTIONS
             if args.r1_controller == semantic.CONTROLLER:
                 instructions += semantic.INSTRUCTIONS
+            if args.r1_controller == temporal.CONTROLLER:
+                instructions += temporal.INSTRUCTIONS
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT

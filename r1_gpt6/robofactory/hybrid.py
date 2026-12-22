@@ -12,6 +12,7 @@ from ..upstream.gate_assessment import GATE_INSTRUCTION
 from . import adaptive, uncertainty
 from .risk import Risk
 from .semantic import SemanticGate
+from .temporal import TemporalGate
 from .phases import PLAN
 from .tasks import TASKS
 
@@ -73,9 +74,11 @@ def plan_schema(options, request_id):
 
 class Hybrid:
     def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False,
-                 risk=False, semantic=False):
+                 risk=False, semantic=False, temporal=False):
         self.joint = joint
         self.semantic = SemanticGate(names) if semantic else None
+        if temporal:
+            self.semantic = TemporalGate(names)
         self.risk = Risk(names) if risk else None
         self.switches = 0
         self.skips = self.consecutive_skips = self.local_steps = 0
@@ -180,7 +183,9 @@ class Hybrid:
             req.update(operation="REVIEW", release_policy="adaptive")
             if self.risk:
                 req.update(risk_adaptive=True, gripper_alert=self.risk.alert)
-            if self.semantic:
+            if isinstance(self.semantic, TemporalGate):
+                req["temporal_gate"] = True
+            elif self.semantic:
                 req["semantic_gate"] = True
             if joint:
                 req.update(operation="JOINT", choices=self.options)

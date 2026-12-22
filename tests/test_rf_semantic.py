@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from r1_gpt6.robofactory import batch, hybrid, semantic, uncertainty
+from r1_gpt6.robofactory import batch, hybrid, semantic, temporal, uncertainty
 
 
 def fk(q):
@@ -54,7 +54,37 @@ def test_prefix_risk_deadline_and_budget():
         assert gate.remaining == [8, 0]
 
 
-def test_review_switch_deadline_and_no_fixed_skip_cap(tmp_path, monkeypatch):
+def test_temporal_alignment_precision_and_real_execution_length():
+    gate = temporal.TemporalGate(["panda-0"])
+    arms = [SimpleNamespace(fk=fk)]
+    draws = np.zeros((3, 50, 1, 8))
+    draws[:, :, 0, 0] = np.arange(50) * .005
+
+    def screen(force=None, remaining=200):
+        return uncertainty.gate(draws, arms, None, remaining, force=force, semantic_gate=gate)
+
+    assert screen("first")["skip_steps"] == 0
+    gate.record(10, 2, False)
+    assert screen()["skip_steps"] == 0  # Repeating the previous path is stale.
+    draws[:, :, 0, 0] += .05
+    assert screen()["skip_steps"] == 20
+    assert screen(remaining=7)["skip_steps"] == 0
+    draws[0, 8:, 0, 0] += .03
+    assert screen()["skip_steps"] == 4
+    draws[0, 7, 0, 0] += .015
+    assert screen()["skip_steps"] == 0
+    gate.reviewed(dict(arms={"panda-0": dict(precision="low")}), 200)
+    assert screen()["skip_steps"] == 4
+    gate.record(2, 2, True)
+    assert gate.age == 2 and gate.price == pytest.approx(18.88)
+    assert gate.tail[0, 0, 0] == pytest.approx(.06)
+    assert screen("new_skill")["skip_steps"] == 0
+    gate.record(50, 20, False)
+    assert gate.age == 0 and gate.price == 20 and screen()["skip_steps"] == 0
+
+
+@pytest.mark.parametrize("use_temporal", [False, True])
+def test_review_switch_deadline_and_no_fixed_skip_cap(tmp_path, monkeypatch, use_temporal):
     names = ["panda-0"]
     choices = hybrid.choices("StackCube")[names[0]]
     operations = []
@@ -72,24 +102,26 @@ def test_review_switch_deadline_and_no_fixed_skip_cap(tmp_path, monkeypatch):
                 assert req["previous"]["review"] is None
                 schema = schema["properties"]["review"]["anyOf"][1]
             for option in schema["properties"]["arms"]["properties"][names[0]]["anyOf"]:
-                assert {"expected_horizon", "precision"} <= set(option["required"])
+                assert "precision" in option["required"]
+                assert ("expected_horizon" in option["properties"]) == (not use_temporal)
             if op == "JOINT":
                 return dict(request_id=rid, reason="switch", review=None, **{names[0]: choices[-1]})
             assessment = dict(task_progress=dict(verified_completed=[], currently_attempting="move", remaining=[]),
                               current_subgoal="move", execution_status="progressing" if req["step_id"] else "not_started",
                               execution_evidence="ok", expected_next_intent="move", predicted_next_intent="move",
                               intent_status="aligned", intent_evidence="ok")
-            return dict(request_id=rid, reason="ok", steps=3, assessment=assessment,
-                        arms={names[0]: dict(mode="student", precision="low",
-                                             expected_horizon=0 if req["step_id"] else 111)})
+            action = dict(mode="student", precision="low")
+            if not use_temporal:
+                action["expected_horizon"] = 0 if req["step_id"] else 111
+            return dict(request_id=rid, reason="ok", steps=3, assessment=assessment, arms={names[0]: action})
 
     arm = SimpleNamespace(q=np.zeros(9), measured=np.eye(4), fk=fk, preview=lambda rows: rows.tolist())
     monkeypatch.setattr(hybrid, "RobotArm", lambda *_: arm)
     ctrl = hybrid.Hybrid("StackCube", Reviewer(), names, SimpleNamespace(planner=names), names, .05, 2500,
-                         joint=True, semantic=True)
+                         joint=True, semantic=not use_temporal, temporal=use_temporal)
     draws = np.zeros((3, 50, 1, 8))
     steps = 0
-    for i, n in enumerate([3, 50, 50, 11, 3]):
+    for i, n in enumerate([3, 22, 10, 5, 3] if use_temporal else [3, 50, 50, 11, 3]):
         folder = tmp_path / str(i)
         folder.mkdir()
         ctrl.plan(folder, {"sensor_data": {}}, steps, i)
@@ -103,18 +135,21 @@ def test_review_switch_deadline_and_no_fixed_skip_cap(tmp_path, monkeypatch):
         ctrl.record(selected, record)
         steps += n
     assert operations == ["PLAN", "REVIEW", "JOINT", "REVIEW"]
-    assert ctrl.risk is None and ctrl.skips == 3 and ctrl.semantic.remaining == [0]
+    assert ctrl.risk is None and ctrl.skips == 3
+    if not use_temporal:
+        assert ctrl.semantic.remaining == [0]
     assert record["semantic"]["calls"] == 2
     assert ctrl.semantic.price == pytest.approx(18 + .5 * (4 - .02 * steps))
 
 
-def test_semantic_batch_matrix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("controller", ["joint_semantic", "joint_temporal"])
+def test_semantic_batch_matrix(tmp_path, monkeypatch, controller):
     seen = []
 
     def run(cmd, **kwargs):
         assert cmd[cmd.index("--max-sim-steps") + 1] == "2500"
         assert cmd[cmd.index("--r1-prefix") + 1] == "50"
-        assert "--acg-wrist" in cmd and "joint_semantic" in cmd
+        assert "--acg-wrist" in cmd and controller in cmd
         seen.append((cmd[4], int(cmd[cmd.index("--seed") + 1])))
         ep = batch.Path(cmd[5])
         ep.mkdir()
@@ -123,7 +158,7 @@ def test_semantic_batch_matrix(tmp_path, monkeypatch):
 
     monkeypatch.setattr(batch.subprocess, "run", run)
     monkeypatch.setattr(sys, "argv", ["batch", str(tmp_path), "--gpus", "a", "b", "--workers-per-gpu", "3",
-                                     "--r1-controller", "joint_semantic", "--r1-port", "5000", "--r1-port", "5001",
+                                     "--r1-controller", controller, "--r1-port", "5000", "--r1-port", "5001",
                                      "--acg-wrist", "--max-sim-steps", "2500", "--seed", "1000", "--episodes", "2"])
     batch.main()
     batch.main()

@@ -1,10 +1,10 @@
 """Paired RoboFactory experiments: independent vs joint planning, same R1 gate."""
 import numpy as np
 
-from . import risk as risk_gate, semantic
+from . import risk as risk_gate, semantic, temporal
 
-GATED = ("adaptive_uncertain", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER)
-JOINT = ("joint", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER)
+GATED = ("adaptive_uncertain", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
+JOINT = ("joint", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
 HYBRIDS = ("plan_correct", "adaptive", "joint", *GATED)
 SAMPLES = 3
 POSITION_M = .03
@@ -42,6 +42,8 @@ def gate(samples, arms, last_grip, remaining, *, force=None, risk=None, skips=0,
     p = poses[..., :3, 3]
     r = poses[..., :3, :3]
     distance = np.linalg.norm(p[:, None] - p[None, :], axis=-1)
+    if isinstance(semantic_gate, temporal.TemporalGate):
+        return semantic_gate.gate_positions(distance, p, force)
     if semantic_gate is not None:
         return semantic_gate.gate(distance, force)
     trace = (r[:, None] * r[None, :]).sum(axis=(-2, -1))
