@@ -81,6 +81,8 @@ def schema(req):
     point = _object(until_step=count, tcp=dict(type="array", minItems=8, maxItems=8, items=dict(type="number")))
 
     def option(mode, **props):
+        if req.get("risk_adaptive"):
+            props["precision"] = dict(type="string", enum=["low", "high"])
         return _object(mode=dict(type="string", enum=[mode]), **props)
 
     action = dict(anyOf=[

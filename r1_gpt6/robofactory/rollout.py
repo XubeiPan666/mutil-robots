@@ -17,6 +17,7 @@ from .generate import PROMPT, schema, validate
 from .tasks import TASKS
 from .phases import CONTROLLERS
 from .serve_r1 import CONFIG as R1_CONFIG
+from . import risk
 from .uncertainty import CONTEXT, GATED, HYBRIDS, JOINT
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
 
@@ -280,6 +281,8 @@ def main():
             instructions = INSTRUCTIONS + WRIST_PROMPT if args.acg_wrist else INSTRUCTIONS
             if args.r1_controller in GATED:
                 instructions = instructions.replace("Alternate PLAN and REVIEW.", "PLAN every round. REVIEW on request.") + CONTEXT
+            if args.r1_controller == risk.CONTROLLER:
+                instructions += risk.INSTRUCTIONS
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
         elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT

@@ -6,6 +6,7 @@ import numpy as np
 from ..controller import write_json
 from .phases import CONTROLLERS
 from .tasks import TASKS
+from .risk import CONTROLLER
 from .uncertainty import GATED, HYBRIDS, JOINT, SAMPLES, draw_ids
 from .wrist_camera import camera_names
 
@@ -62,7 +63,8 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
         solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                               base_pose=[a.robot.pose for a in agents])
         hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
-                        dynamic=args.r1_controller != "plan_correct", joint=args.r1_controller in JOINT)
+                        dynamic=args.r1_controller != "plan_correct", joint=args.r1_controller in JOINT,
+                        risk=args.r1_controller == CONTROLLER)
     else:
         controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
@@ -123,6 +125,11 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
                     end = "smoke"
                 if end or transition:
                     break
+                if hybrid and hybrid.risk:
+                    alert = hybrid.risk.monitor(action[:, 7], state[:, 7])
+                    if alert:
+                        record["gripper_alert"] = alert
+                        break
             record.update(stop=steps, measured_widths=widths, transition=transition, after=state.tolist(),
                           issued_grippers=np.stack(issued)[:, :, 7].tolist())
             if hybrid:
@@ -132,6 +139,8 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
                 print(f"step {steps}: {transition} -> phase {controller.index+1}", flush=True)
     if hybrid:
         metrics = hybrid.metrics(calls)
+        if hybrid.risk:
+            metrics["gripper_alerts"] = hybrid.risk.interruptions
         if gated:
             metrics.update(samples_per_proposal=SAMPLES, skipped_reviews=hybrid.skips, local_steps=hybrid.local_steps)
         return dict(success=end == "success", reason=end, limit=limit, steps=steps, waypoints=steps,

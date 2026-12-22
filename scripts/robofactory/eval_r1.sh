@@ -61,11 +61,17 @@ cd "$ws/research/per-arm-replanning/robofactory-original/upstream"
 export PYTHONPATH="$repo:$PWD"
 results=${RF_RESULTS:-$output}
 mkdir -p "$results"
+if [[ -n "${RF_CASES:-}" ]]; then
+    read -r -a cases <<< "$RF_CASES"
+    (( ${#cases[@]} > 0 )) || exit 2
+    for pair in "${cases[@]}"; do args+=(--case "$pair"); done
+fi
 if [[ -n "${R1_PREFIX:-}" ]]; then args+=(--r1-prefix "$R1_PREFIX"); fi
 if [[ "${RF_ACG_WRIST:-0}" = 1 ]]; then args+=(--acg-wrist); fi
 if [[ -n "${RF_MAX_SIM_STEPS:-}" ]]; then args+=(--max-sim-steps "$RF_MAX_SIM_STEPS"); fi
 if [[ "${R1_CONTROLLER:-legacy}" = plan_correct || "${R1_CONTROLLER:-legacy}" = adaptive || "${R1_CONTROLLER:-legacy}" = joint ||
-      "${R1_CONTROLLER:-legacy}" = adaptive_uncertain || "${R1_CONTROLLER:-legacy}" = joint_uncertain ]]; then
+      "${R1_CONTROLLER:-legacy}" = adaptive_uncertain || "${R1_CONTROLLER:-legacy}" = joint_uncertain ||
+      "${R1_CONTROLLER:-legacy}" = joint_risk ]]; then
     unset OPENAI_API_KEY xb_OPENAI_API_KEY
     export PATH="$ws/tools/bin:$PATH" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 fi

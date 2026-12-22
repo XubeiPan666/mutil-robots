@@ -1,8 +1,10 @@
 """Paired RoboFactory experiments: independent vs joint planning, same R1 gate."""
 import numpy as np
 
-GATED = ("adaptive_uncertain", "joint_uncertain")
-JOINT = ("joint", "joint_uncertain")
+from .risk import CONTROLLER
+
+GATED = ("adaptive_uncertain", "joint_uncertain", CONTROLLER)
+JOINT = ("joint", "joint_uncertain", CONTROLLER)
 HYBRIDS = ("plan_correct", "adaptive", "joint", *GATED)
 SAMPLES = 3
 POSITION_M = .03
@@ -24,7 +26,7 @@ def draw_ids(index):
     return [index + (draw << 24) for draw in range(SAMPLES)]
 
 
-def gate(samples, arms, last_grip, remaining, *, force=None):
+def gate(samples, arms, last_grip, remaining, *, force=None, risk=None, skips=0):
     """Choose one whole multi-arm sample and stop before the first uncertain tick."""
     if samples.shape != (SAMPLES, 50, len(arms), 8) or not np.isfinite(samples).all():
         raise ValueError("Invalid R1 samples")
@@ -48,15 +50,23 @@ def gate(samples, arms, last_grip, remaining, *, force=None):
     spread = distance.max(axis=(0, 1, 3))
     rotation = angle.max(axis=(0, 1, 3))
     grip = (closed != (np.asarray(last_grip) < 0)).any(axis=(0, 2))
-    unsafe = (spread > POSITION_M) | (rotation > ROTATION_RAD) | grip
+    extra = {}
+    if risk is None:
+        unsafe = (spread > POSITION_M) | (rotation > ROTATION_RAD) | grip
+    else:
+        blocked, capped, detail = risk.limits(samples, last_grip, distance, angle, skips, POSITION_M, ROTATION_RAD)
+        unsafe = blocked | grip
+        extra["risk"] = detail
     prefix = int(np.flatnonzero(unsafe)[0]) if unsafe.any() else horizon
     reason = force
     if not reason and prefix < min(horizon, MIN_PREFIX):
         reason = "gripper" if grip[prefix] else "dispersion"
+        if risk is not None and capped[prefix]:
+            reason = "precision_limit"
     release = 0 if reason else prefix
     # A reviewed proposal is shown in full. For local execution, choose by prefix only.
     medoid = int(cost[:, :, :release or horizon].sum(axis=(1, 2, 3)).argmin())
     return dict(draw=medoid, skip_steps=release, reason=reason or "consensus",
                 position_limit_m=POSITION_M, rotation_limit_rad=ROTATION_RAD,
                 min_prefix=MIN_PREFIX, max_skips=MAX_SKIPS,
-                spread_m=spread.tolist(), spread_rad=rotation.tolist(), grip_event=grip.tolist())
+                spread_m=spread.tolist(), spread_rad=rotation.tolist(), grip_event=grip.tolist(), **extra)

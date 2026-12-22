@@ -10,6 +10,7 @@ from ..kinematics import RobotArm, pose
 from ..reviewer import decision_schema, png, review_prompt
 from ..upstream.gate_assessment import GATE_INSTRUCTION
 from . import adaptive, uncertainty
+from .risk import Risk
 from .phases import PLAN
 from .tasks import TASKS
 
@@ -70,8 +71,9 @@ def plan_schema(options, request_id):
 
 
 class Hybrid:
-    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False):
+    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False, risk=False):
         self.joint = joint
+        self.risk = Risk(names) if risk else None
         self.switches = 0
         self.skips = self.consecutive_skips = self.local_steps = 0
         dynamic = dynamic or joint
@@ -140,9 +142,12 @@ class Hybrid:
             force = "first"
         elif after_switch or self.prompts != self.previous["instructions"]:
             force = "new_skill"
+        elif self.risk and self.risk.alert:
+            force = "grip_alert"
         elif self.consecutive_skips >= uncertainty.MAX_SKIPS:
             force = "periodic"
-        result = uncertainty.gate(samples, self.arms, self.last_grip, self.state["remaining_sim_steps"], force=force)
+        result = uncertainty.gate(samples, self.arms, self.last_grip, self.state["remaining_sim_steps"],
+                                  force=force, risk=self.risk, skips=self.consecutive_skips)
         prefix = "switched_" if after_switch else ""
         np.save(self.folder / (prefix + "samples.npy"), samples)
         write_json(self.folder / (prefix + "gate.json"), result)
@@ -150,6 +155,8 @@ class Hybrid:
         if not result["skip_steps"]:
             self.consecutive_skips = 0
             return chunk, self.review(chunk, after_switch=after_switch)
+        if self.risk:
+            self.risk.carry(result)
         self.skips += 1
         self.consecutive_skips += 1
         self.corrections = {}
@@ -168,6 +175,8 @@ class Hybrid:
                                            enumerate(zip(self.names, self.arms))})
         if self.dynamic:
             req.update(operation="REVIEW", release_policy="adaptive")
+            if self.risk:
+                req.update(risk_adaptive=True, gripper_alert=self.risk.alert)
             if joint:
                 req.update(operation="JOINT", choices=self.options)
             prompt = json.dumps(req, allow_nan=False)
@@ -202,6 +211,8 @@ class Hybrid:
                     reply = dict(raw["review"], request_id=raw["request_id"])
                 if self.dynamic:
                     selected, corrections = adaptive.select(req, reply, chunk, self.arms)
+                    if self.risk:
+                        self.risk.reviewed(reply)
                 else:
                     selected, _, corrections = apply_decision(
                         req, reply, chunk.reshape(50, -1), self.arms, arm_names=self.names)

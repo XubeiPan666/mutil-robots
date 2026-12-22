@@ -15,6 +15,13 @@ from .phases import CONTROLLERS
 from .rollout import HYBRIDS, RESOLUTIONS, add_gpt_options, check_gpt_options
 
 
+def parse_case(text):
+    name, sep, seed = text.partition(":")
+    if name not in TASKS or not sep or not seed.isdecimal() or int(seed) >= 2**32:
+        raise argparse.ArgumentTypeError("Specify a known Task:seed pair")
+    return name, int(seed)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("root", type=Path)
@@ -22,6 +29,7 @@ def main():
     add_gpt_options(p)
     p.add_argument("--seed", type=int, default=1000)
     p.add_argument("--episodes", type=int, default=1, help="Consecutive seeds per task")
+    p.add_argument("--case", action="append", type=parse_case, help="Explicit Task:seed pair, repeatable")
     p.add_argument("--retries", type=int, default=0, help="Retry unscored errors only")
     p.add_argument("--resolutions", nargs="+", choices=RESOLUTIONS)
     p.add_argument("--gpus", nargs="+", required=True)
@@ -32,6 +40,8 @@ def main():
     args = p.parse_args()
     check_gpt_options(p, args)
     hybrid = args.r1_controller in HYBRIDS
+    if args.case and (len(set(args.case)) != len(args.case) or args.episodes != 1 or args.seed != 1000):
+        p.error("Explicit cases must be unique and replace the seed range")
     if args.workers_per_gpu < 1:
         p.error("Workers per GPU must be positive")
     if args.episodes < 1 or args.retries < 0:
@@ -63,11 +73,11 @@ def main():
         root.mkdir(parents=True, exist_ok=True)
     tasks = queue.Queue()
     seeds = range(args.seed, args.seed + args.episodes)
-    for seed in seeds:
-        for name in TASKS:
-            for size, root in roots.items():
-                if not list((root / str(seed) / name).glob("attempt-*/episode/metrics.json")):
-                    tasks.put((name, size, seed))
+    cases = args.case or [(name, seed) for seed in seeds for name in TASKS]
+    for name, seed in cases:
+        for size, root in roots.items():
+            if not list((root / str(seed) / name).glob("attempt-*/episode/metrics.json")):
+                tasks.put((name, size, seed))
     stop = parent / "stop"
 
     def worker(uuid):
@@ -118,9 +128,9 @@ def main():
     with ThreadPoolExecutor(len(workers)) as pool:
         list(pool.map(worker, workers))
     metrics = [json.loads(f.read_text()) for root in roots.values()
-               for seed in seeds for f in (root / str(seed)).glob("*/attempt-*/episode/metrics.json")]
+               for name, seed in cases for f in (root / str(seed) / name).glob("attempt-*/episode/metrics.json")]
     print("complete", len(metrics), "success", sum(m["success"] for m in metrics))
-    if len(metrics) != len(TASKS) * len(sizes) * len(seeds):
+    if len(metrics) != len(cases) * len(sizes):
         raise SystemExit(1)
 
 
