@@ -71,7 +71,7 @@ if [[ "${RF_ACG_WRIST:-0}" = 1 ]]; then args+=(--acg-wrist); fi
 if [[ -n "${RF_MAX_SIM_STEPS:-}" ]]; then args+=(--max-sim-steps "$RF_MAX_SIM_STEPS"); fi
 if [[ "${R1_CONTROLLER:-legacy}" = plan_correct || "${R1_CONTROLLER:-legacy}" = adaptive || "${R1_CONTROLLER:-legacy}" = joint ||
       "${R1_CONTROLLER:-legacy}" = adaptive_uncertain || "${R1_CONTROLLER:-legacy}" = joint_uncertain ||
-      "${R1_CONTROLLER:-legacy}" = joint_risk ]]; then
+      "${R1_CONTROLLER:-legacy}" = joint_risk || "${R1_CONTROLLER:-legacy}" = joint_semantic ]]; then
     unset OPENAI_API_KEY xb_OPENAI_API_KEY
     export PATH="$ws/tools/bin:$PATH" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 fi

@@ -11,6 +11,7 @@ from ..reviewer import decision_schema, png, review_prompt
 from ..upstream.gate_assessment import GATE_INSTRUCTION
 from . import adaptive, uncertainty
 from .risk import Risk
+from .semantic import SemanticGate
 from .phases import PLAN
 from .tasks import TASKS
 
@@ -71,8 +72,10 @@ def plan_schema(options, request_id):
 
 
 class Hybrid:
-    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False, risk=False):
+    def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False,
+                 risk=False, semantic=False):
         self.joint = joint
+        self.semantic = SemanticGate(names) if semantic else None
         self.risk = Risk(names) if risk else None
         self.switches = 0
         self.skips = self.consecutive_skips = self.local_steps = 0
@@ -144,10 +147,10 @@ class Hybrid:
             force = "new_skill"
         elif self.risk and self.risk.alert:
             force = "grip_alert"
-        elif self.consecutive_skips >= uncertainty.MAX_SKIPS:
+        elif not self.semantic and self.consecutive_skips >= uncertainty.MAX_SKIPS:
             force = "periodic"
         result = uncertainty.gate(samples, self.arms, self.last_grip, self.state["remaining_sim_steps"],
-                                  force=force, risk=self.risk, skips=self.consecutive_skips)
+                                  force=force, risk=self.risk, skips=self.consecutive_skips, semantic_gate=self.semantic)
         prefix = "switched_" if after_switch else ""
         np.save(self.folder / (prefix + "samples.npy"), samples)
         write_json(self.folder / (prefix + "gate.json"), result)
@@ -177,6 +180,8 @@ class Hybrid:
             req.update(operation="REVIEW", release_policy="adaptive")
             if self.risk:
                 req.update(risk_adaptive=True, gripper_alert=self.risk.alert)
+            if self.semantic:
+                req["semantic_gate"] = True
             if joint:
                 req.update(operation="JOINT", choices=self.options)
             prompt = json.dumps(req, allow_nan=False)
@@ -213,6 +218,8 @@ class Hybrid:
                     selected, corrections = adaptive.select(req, reply, chunk, self.arms)
                     if self.risk:
                         self.risk.reviewed(reply)
+                    if self.semantic:
+                        self.semantic.reviewed(reply, req["remaining_sim_steps"])
                 else:
                     selected, _, corrections = apply_decision(
                         req, reply, chunk.reshape(50, -1), self.arms, arm_names=self.names)
@@ -247,6 +254,8 @@ class Hybrid:
             review = self.previous["review"]
             record.update(requested_steps=review["steps"], executed_steps=len(actions),
                           modes={k: v["mode"] for k, v in review["arms"].items()})
+        if self.semantic:
+            record["semantic"] = self.semantic.record(len(actions), self.calls, self.previous["review"] is None)
         self.last_grip = record["issued_grippers"][-1]
         self.previous["execution"] = record
         np.save(self.folder / "selected.npy", np.stack(actions))

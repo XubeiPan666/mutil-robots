@@ -24,6 +24,36 @@ python3 -m r1_gpt6.robofactory.report "$variant/320x240/live" --live-root --epis
 Create `$variant/stop` to stop scheduling new episodes. Multiple simulator
 workers can share a GPU by setting RF_WORKERS_PER_GPU above one.
 
+## Joint semantic review
+
+Use the adaptive launch above with a fresh results directory and these settings
+for the 22-episode comparison. Clear RF_CASES to use both seeds for all tasks.
+
+```bash
+unset RF_CASES
+export R1_CONTROLLER=joint_semantic SEED=1000 EPISODES=2 RF_ACG_WRIST=1 RF_MAX_SIM_STEPS=2500
+export R1_GPT_MODEL=gpt-6.2-sol R1_GPT_EFFORT=high R1_PREFIX=50
+bash scripts/robofactory/eval_r1.sh "$RF_RESULTS/session_$(date +%s)" "$POLICY_UUIDS" "${SIM_UUIDS[@]}"
+variant="$RF_RESULTS/joint_semantic/acg_wrist/steps_2500"
+python3 -m r1_gpt6.robofactory.report "$variant/320x240/live" --live-root --episodes 2 --seed 1000
+```
+
+The first proposal and any replacement after a skill switch require review.
+Each reviewed arm sets precision and a deadline in extra autonomous ticks after
+the approved action. A zero deadline requires immediate review at the next
+observation. Each subsequent proposal uses three R1 draws. The mean pairwise TCP
+distance in mm is doubled for high precision. All arms advance together up to
+the first over-threshold tick (excluded), earliest deadline or simulation limit.
+The chosen joint draw minimizes summed TCP distance to all draws over the released
+prefix or over the available proposal for review.
+
+The episode starts at lambda 18. After each execution, add
+`0.5 * (GPT replies - 0.02 * actual ticks)` and clip to [0, 30].
+The target is a soft budget. Calls include planning, skill switches and validation
+replies. The gate log contains per-tick risks and previous deadlines. The execution
+log contains actual steps, lambda changes and updated deadlines. Only autonomous
+execution spends the new authorization.
+
 ## Fixed 50-step review
 
 Run the 11 original RoboFactory tasks with the atomic_v2 R1 checkpoint. The public goal,

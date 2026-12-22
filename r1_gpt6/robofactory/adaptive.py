@@ -81,8 +81,10 @@ def schema(req):
     point = _object(until_step=count, tcp=dict(type="array", minItems=8, maxItems=8, items=dict(type="number")))
 
     def option(mode, **props):
-        if req.get("risk_adaptive"):
+        if req.get("risk_adaptive") or req.get("semantic_gate"):
             props["precision"] = dict(type="string", enum=["low", "high"])
+        if req.get("semantic_gate"):
+            props["expected_horizon"] = dict(type="integer", minimum=0, maximum=req["remaining_sim_steps"])
         return _object(mode=dict(type="string", enum=[mode]), **props)
 
     action = dict(anyOf=[

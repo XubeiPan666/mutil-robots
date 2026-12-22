@@ -1,10 +1,10 @@
 """Paired RoboFactory experiments: independent vs joint planning, same R1 gate."""
 import numpy as np
 
-from .risk import CONTROLLER
+from . import risk as risk_gate, semantic
 
-GATED = ("adaptive_uncertain", "joint_uncertain", CONTROLLER)
-JOINT = ("joint", "joint_uncertain", CONTROLLER)
+GATED = ("adaptive_uncertain", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER)
+JOINT = ("joint", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER)
 HYBRIDS = ("plan_correct", "adaptive", "joint", *GATED)
 SAMPLES = 3
 POSITION_M = .03
@@ -26,7 +26,7 @@ def draw_ids(index):
     return [index + (draw << 24) for draw in range(SAMPLES)]
 
 
-def gate(samples, arms, last_grip, remaining, *, force=None, risk=None, skips=0):
+def gate(samples, arms, last_grip, remaining, *, force=None, risk=None, skips=0, semantic_gate=None):
     """Choose one whole multi-arm sample and stop before the first uncertain tick."""
     if samples.shape != (SAMPLES, 50, len(arms), 8) or not np.isfinite(samples).all():
         raise ValueError("Invalid R1 samples")
@@ -42,6 +42,8 @@ def gate(samples, arms, last_grip, remaining, *, force=None, risk=None, skips=0)
     p = poses[..., :3, 3]
     r = poses[..., :3, :3]
     distance = np.linalg.norm(p[:, None] - p[None, :], axis=-1)
+    if semantic_gate is not None:
+        return semantic_gate.gate(distance, force)
     trace = (r[:, None] * r[None, :]).sum(axis=(-2, -1))
     angle = np.arccos(np.clip((trace - 1) / 2, -1, 1))
     closed = samples[..., 7] < 0

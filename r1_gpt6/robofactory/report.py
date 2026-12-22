@@ -31,6 +31,14 @@ def report_hybrid(root, seed, episodes):
     print(f"Total {total}/{len(TASKS)*episodes}, success={wins}, GPT calls in completed episodes={calls}")
     if total:
         print(f"Success rate on completed episodes: {wins/total:.2%}")
+        rows = [m for group in groups for m in group.values()]
+        if all("semantic" in m for m in rows):
+            steps = sum(m["steps"] for m in rows)
+            skipped = sum(m["skipped_reviews"] for m in rows)
+            decisions = sum(m["decisions"] for m in rows)
+            seconds = sum(m["seconds"] for m in rows)
+            print(f"GPT calls/100 ticks={100*calls/steps:.2f}  calls/episode={calls/total:.2f}  "
+                  f"skipped reviews={skipped}/{decisions}  minutes/episode={seconds/total/60:.2f}")
 
 
 def main():
