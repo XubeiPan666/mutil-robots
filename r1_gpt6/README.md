@@ -157,3 +157,18 @@ batch command to resume. It skips scored episodes and keeps earlier logs for
 failed attempts. Workers share the selected simulation GPU and GPT backend.
 `metrics.json` records `gpt_calls`, `r1_predictions`, and the numbers of policy
 waypoints and simulation control steps.
+
+### ACG-Bench GPT with optional R1
+
+Use the six-task ACG R1 server with the same ACT and TOOL_REVIEW schema as RoboFactory.
+Run `python -m r1_gpt6.generate_batch --stage tool_call --port 20011 --output RUN --episodes 2 --workers 1`.
+The default matrix is 23 conditions, seeds 1000 and 1001, 4000 control ticks per episode.
+Set `R1_GPT_EFFORT=medium` to match the RoboFactory tool experiment. Supply one GPU UUID per
+worker with `--gpus` to distribute rendering. Use `--output RUN --report-only` to inspect results.
+
+The controller sees a language goal specifying roles and order or synchrony, a fixed vocabulary
+per task, RGB and robot proprioception. It never receives the benchmark phase or tracker state.
+ACG uses paired inference even for a single requested arm. Only requested proposals reach review.
+The other arm must use generated waypoints. Both routes use interpolated motion, so 1–50 waypoints
+can take more than 50 simulation ticks. Metrics count one paired request as one R1 prediction.
+The main score is environment task_success. Inspect the separate tracker for milestone compliance.

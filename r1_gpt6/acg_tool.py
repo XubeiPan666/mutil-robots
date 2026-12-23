@@ -1,0 +1,175 @@
+"""ACG-Bench adapter for the same ACT -> optional R1 -> TOOL_REVIEW policy as RF."""
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+import yaml
+
+from .controller import CAMERAS, write_json
+from .reviewer import png
+from .robofactory.tool_policy import ToolPolicy
+from .robofactory.tool_schema import INSTRUCTIONS
+from .tasks import TASKS
+
+NAMES = ("panda-0", "panda-1")
+CONFIG = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory/script/MACG"
+TOOL_INSTRUCTIONS = INSTRUCTIONS.replace(
+    "head_camera_agentN belongs to panda-N.",
+    "global_image is shared. image_agentN is the wrist camera on panda-N."
+).replace(
+    "Each step is one control tick", "Each step is one interpolated waypoint (one or more control ticks)"
+).replace("per tick", "per waypoint").replace(" ticks, close", " waypoints, close")
+
+
+def task_spec(task, condition):
+    """Only static language is used here. Never query a phase detector or tracker."""
+    spec = TASKS[task]
+    if condition not in spec.conditions:
+        raise ValueError("Unsupported task condition")
+    vocab = {name: set() for name in NAMES}
+    for variant in spec.conditions:
+        path = CONFIG / spec.scene / f"{task}_{variant}.yaml"
+        phases = yaml.safe_load(path.read_text(encoding="utf8"))["phase_instructions"]
+        for phase in phases.values():
+            for i, name in enumerate(NAMES):
+                vocab[name].add(phase[f"agent{i}"].strip())
+    options = {name: sorted(words) for name, words in vocab.items()}
+    sync = condition in ("sync", "syncreorder")
+    first, second = (1, 0) if condition in ("reorder", "syncreorder") else (0, 1)
+    if task in ("stack_cubes", "stack_bowls", "place_burger_fries"):
+        items = {"stack_cubes": ("blue cube", "green cube"), "stack_bowls": ("left bowl", "right bowl"),
+                 "place_burger_fries": ("burger", "fries")}[task]
+        goal = f"Panda-0 handles the {items[0]}, panda-1 the {items[1]}. "
+        goal += ("Pick both up concurrently before placing either. " if sync else
+                 f"Wait to pick up the {items[second]} until the {items[first]} is placed. ")
+        if task == "place_burger_fries":
+            goal += f"Place and release both on the central tray, {items[first]} first."
+        else:
+            base = "marked target" if task == "stack_cubes" else "central tray"
+            goal += f"Place the {items[first]} on the {base}, then stack the {items[second]} on it. Release both."
+        technique = "Keep any held item secure while waiting. Clear the other gripper before descending."
+    elif task == "push_cubes":
+        goal = "Panda-0 pushes the blue cube, panda-1 the green cube, both into the marked region. "
+        goal += (f"Push concurrently, with panda-{first} taking the lead." if sync else
+                 f"Panda-{first} pushes first, then panda-{second}.")
+        technique = "Approach from behind each cube and push low across the table without lifting."
+    elif task in ("place_object_cabinet", "place_object_bowl_cabinet"):
+        item = "bowl" if task == "place_object_bowl_cabinet" else "green box"
+        goal = f"Panda-1 pulls the drawer open and holds it. Panda-0 places the {item} inside and releases. "
+        goal += ("Pick up the item while grasping the handle." if sync else
+                 "Open the drawer before picking up the item.")
+        technique = "Maintain the handle grip and clear the drawer rim before lowering the item."
+    elif task == "place_cube_in_bowl":
+        goal = "Panda-1 puts the bowl on the central tray. Panda-0 puts the cube inside the placed bowl. "
+        goal += "Pick up both concurrently." if sync else "Place the bowl before picking up the cube."
+        technique = "Wait for a clear path above the bowl before lowering and releasing the cube."
+    elif task == "place_can_basket":
+        goal = "Panda-1 lifts and holds the basket. Panda-0 places and releases the can inside it. "
+        goal += "Pick up both concurrently." if sync else "Lift the basket before picking up the can."
+        technique = "Keep the basket steady and clear its rim before lowering the can."
+    else:
+        raise ValueError(task)
+    return goal, technique, options
+
+
+class PairedPolicy(ToolPolicy):
+    def camera_images(self, obs):
+        return {key: png(obs[key]) for key in CAMERAS}
+
+    def predict(self, client, checkpoint, obs, state, index, names, arms, skills):
+        # ACG R1 has a fixed two-arm interface. Discard the unrequested side completely.
+        request = {k: obs[k] for k in CAMERAS}
+        for i in range(2):
+            for key in ("joint_position", "gripper_position"):
+                field = f"{key}_agent{i}"
+                request[field] = obs[field]
+        request["task"] = " | ".join(skills.get(k, "Wait for the other robot.") for k in names)
+        actions = np.asarray(client.infer(request)["actions"], dtype=float)
+        if actions.shape != (50, 16) or not np.isfinite(actions).all():
+            raise ValueError("Invalid paired R1 output")
+        chunk = actions.reshape(50, 2, 8)
+        preview = {}
+        for i, k in enumerate(names):
+            if k in skills:
+                preview[k] = arms[i].preview(chunk[:, i])
+            else:
+                chunk[:, i] = 0
+        return chunk, preview, checkpoint
+
+    def control_ticks(self, selected):
+        from .execution import waypoint_commands
+
+        if self.route == "direct":
+            yield from selected  # already interpolated by ToolPolicy
+            return
+        for i, target in enumerate(selected):
+            measured = np.stack([np.asarray(a.robot.get_qpos()).reshape(9)[:7] for a in self.agents])
+            self.resolve(target, i, measured)
+            paths = [waypoint_commands(plan, measured[j] if i == 0 or j in self.corrections
+                                       else selected[i-1, j, :7], target[j])
+                     for j, plan in enumerate(self.solver.planner)]
+            self.points_started += 1
+            for tick in range(max(map(len, paths))):
+                yield np.stack([p[min(tick, len(p)-1)] for p in paths])
+
+
+@dataclass
+class ACGTool:
+    task: str
+    condition: str
+    reviewer: object
+    client: object
+    checkpoint: str
+    output: Path
+    stage = "tool_call"
+
+    def run(self, args, env, planner, env_id, tracker, example, build_input, limit):
+        from script.MACG.eval_common.eval_hooks import finalize_episode_metrics, sample_progress
+
+        policy = PairedPolicy(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
+                              1. / env.unwrapped.control_freq, limit, dynamic=True,
+                              task_spec=task_spec(self.task, self.condition))
+        started = monotonic()
+        steps = decisions = waypoints = 0
+        end = None
+        while not end:
+            folder = self.output / f"decision_{decisions:04d}"
+            folder.mkdir()
+            selected = policy.decide(self.client, self.checkpoint, folder, example, None, steps, decisions)
+            issued = []
+            for command in policy.control_ticks(selected):
+                command[:, 7] = command[:, 7].clip(-1, 1)
+                obs, _, terminated, truncated, info = env.step(dict(zip(NAMES, command)))
+                steps += 1
+                issued.append(command.copy())
+                sample_progress(tracker, info, obs)
+                if bool(info.get("success", False)):
+                    end = "success"
+                elif bool(terminated):
+                    end = "terminated"
+                elif steps >= limit:
+                    end = "max_sim_steps"
+                elif bool(truncated):
+                    end = "truncated"
+                if end:
+                    break
+            if not issued:
+                raise RuntimeError("Empty ACG execution")
+            record = dict(start=steps-len(issued), stop=steps, issued_grippers=[x[:, 7].tolist() for x in issued],
+                          executed_waypoints=policy.points_started, success=end == "success",
+                          terminated=bool(terminated), truncated=bool(truncated), end_reason=end)
+            policy.record(issued, record)
+            write_json(folder / "execution.json", record)
+            decisions += 1
+            waypoints += policy.points_started
+            if not end:
+                example = build_input(obs, *issued[-1], "")
+        metrics = finalize_episode_metrics(
+            tracker, task_success=end == "success", seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
+            env_id=env_id, status=args.status, phase_config=args.phase_config, policy_steps=decisions)
+        metrics.update(policy.metrics(decisions, end))
+        metrics.update(stage=self.stage, end_reason=end, sim_steps=steps, max_sim_steps=limit,
+                       policy_waypoints=waypoints, gpt_calls=policy.calls, r1_arm_proposals=metrics["r1_predictions"],
+                       r1_predictions=policy.tool_calls, elapsed_s=monotonic()-started)
+        return metrics

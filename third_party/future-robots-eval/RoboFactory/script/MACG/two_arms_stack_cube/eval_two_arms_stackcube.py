@@ -487,6 +487,8 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
         if max_sim_steps is None:
             max_sim_steps = gym.spec(env_id).max_episode_steps
         env_kwargs["max_episode_steps"] = max_sim_steps
+        if hybrid.stage == "tool_call":
+            env_kwargs["render_backend"] = "cuda:0"
         if waypoint_budget is None:
             waypoint_budget = max_sim_steps
     env: BaseEnv = gym.make(env_id, **env_kwargs)
@@ -597,6 +599,11 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
         print(f"Initial phase: {initial_phase}, prompt: {initial_prompt}")
 
     unified_example = get_unified_model_input(raw_obs, init_qpos_0, init_qpos_1, initial_prompt)
+    if hybrid is not None and hybrid.stage == "tool_call":
+        from r1_gpt6.execution import run_episode
+        return run_episode(args, env, planner, env_id, progress_tracker, hybrid, None, None,
+                           unified_example, None, None, get_unified_model_input, None,
+                           waypoint_budget, max_sim_steps)
 
     start_time = time.time()
 

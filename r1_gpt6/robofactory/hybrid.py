@@ -74,7 +74,7 @@ def plan_schema(options, request_id):
 
 class Hybrid:
     def __init__(self, task, reviewer, names, solver, agents, dt, limit, *, dynamic=False, joint=False,
-                 risk=False, semantic=False, temporal=False):
+                 risk=False, semantic=False, temporal=False, task_spec=None):
         self.joint = joint
         self.semantic = SemanticGate(names) if semantic else None
         if temporal:
@@ -84,15 +84,18 @@ class Hybrid:
         self.skips = self.consecutive_skips = self.local_steps = 0
         dynamic = dynamic or joint
         self.dynamic = dynamic
-        self.technique = adaptive.SKILLS[task] if dynamic else None
+        if task_spec is None:
+            self.technique = adaptive.SKILLS[task] if dynamic else None
+            self.options = choices(task)
+            self.goal = TASKS[task][1]
+        else:
+            self.goal, self.technique, self.options = task_spec
         self.reviewer = reviewer
         self.names = names
         self.solver = solver
         self.agents = agents
-        self.options = choices(task)
         if list(self.options) != names or len(agents) != len(names) or len(solver.planner) != len(names):
             raise ValueError("RoboFactory arm layout mismatch")
-        self.goal = TASKS[task][1]
         self.dt = dt
         self.limit = limit
         self.previous = None
@@ -109,12 +112,15 @@ class Hybrid:
         write_json(self.folder / "usage.json", dict(total=self.reviewer.rpc.total, limits=self.reviewer.rpc.limits))
         return reply
 
+    def camera_images(self, obs):
+        return {name: png(sensor["rgb"][0].cpu().numpy()) for name, sensor in obs["sensor_data"].items()}
+
     def observe(self, folder, obs, steps, index):
         self.folder = folder
         self.arms = [RobotArm(p, a) for p, a in zip(self.solver.planner, self.agents)]
         if self.last_grip is None:
             self.last_grip = [1. if arm.q[7:].sum() > .04 else -1. for arm in self.arms]
-        images = {name: png(sensor["rgb"][0].cpu().numpy()) for name, sensor in obs["sensor_data"].items()}
+        images = self.camera_images(obs)
         for name, data in images.items():
             (folder / (name + ".png")).write_bytes(data)
         self.images = {"previous_" + k: v for k, v in self.last_images.items()}

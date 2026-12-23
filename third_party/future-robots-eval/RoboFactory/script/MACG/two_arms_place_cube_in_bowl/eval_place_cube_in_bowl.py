@@ -449,6 +449,8 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
 
     if hybrid is not None:
         env_kwargs["max_episode_steps"] = max_sim_steps
+        if hybrid.stage == "tool_call":
+            env_kwargs["render_backend"] = "cuda:0"
     env: BaseEnv = gym.make(env_id, **env_kwargs)
 
     if args.replay_manifest is not None:

@@ -464,6 +464,8 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
 
     if hybrid is not None:
         env_kwargs["max_episode_steps"] = max_sim_steps
+        if hybrid.stage == "tool_call":
+            env_kwargs["render_backend"] = "cuda:0"
     env: BaseEnv = gym.make(env_id, **env_kwargs)
 
     if args.replay_manifest is not None:
@@ -523,7 +525,7 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     init_qpos_1 = raw_obs['agent']['panda-1']['qpos'].squeeze(0)[:-2].numpy()
     init_qpos_1 = np.append(init_qpos_1, planner.gripper_state[1])
 
-    if hybrid is not None and hybrid.stage in ("plan_correct", "plan_only"):
+    if hybrid is not None and hybrid.stage in ("plan_correct", "plan_only", "tool_call"):
         # The benchmark tracker above is for scoring only. Even the first prompt comes from GPT.
         from r1_gpt6.execution import run_episode
 

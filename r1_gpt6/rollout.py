@@ -51,7 +51,7 @@ class R1Client:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True,
-                        choices=["baseline", "observe", "prefix", "correct", *PLANNING_STAGES, "schedule", "generate"])
+                        choices=["baseline", "observe", "prefix", "correct", *PLANNING_STAGES, "schedule", "generate", "tool_call"])
     parser.add_argument("--task", choices=TASKS, default="stack_cubes")
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
     parser.add_argument("--release-policy", choices=["matched50"],
@@ -65,6 +65,9 @@ def main():
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
     args = parser.parse_args()
+    tool = args.stage == "tool_call"
+    if tool and (args.reviewer != "codex" or args.max_waypoints is not None):
+        parser.error("tool_call uses Codex and --max-sim-steps only")
     if args.release_policy and args.stage not in ("correct", *PLANNING_STAGES):
         parser.error("--release-policy requires correct, plan_correct or plan_only")
     if args.stage in PLANNING_STAGES and args.task != "place_object_bowl_cabinet":
@@ -98,7 +101,7 @@ def main():
         evaluator = import_module(task.evaluator)
 
         evaluator.client = client
-        uses_gpt = generates or args.stage in ("observe", "correct", *PLANNING_STAGES, "schedule")
+        uses_gpt = tool or generates or args.stage in ("observe", "correct", *PLANNING_STAGES, "schedule")
         write_json(
             out / "run.json",
             dict(
@@ -114,7 +117,7 @@ def main():
                 prefix=args.prefix if args.stage == "prefix" else None,
                 max_sim_steps=args.max_sim_steps,
                 max_waypoints=args.max_waypoints,
-                max_generated_waypoints=MAX_WAYPOINTS_PER_TURN if generates else None,
+                max_generated_waypoints=MAX_WAYPOINTS_PER_TURN if generates or tool else None,
             ),
         )
         if uses_gpt:
@@ -132,15 +135,23 @@ def main():
                     "The following action review rules apply only on REVIEW calls.\n" + INSTRUCTIONS
                 )
             timeout = GENERATION_TIMEOUT if generates else 300
-            if args.reviewer == "api":
+            if tool:
+                from .acg_tool import ACGTool, TOOL_INSTRUCTIONS
+                from .robofactory.rollout import Meter
+                reviewer_workspace = TemporaryDirectory(prefix="acg-tool-")
+                reviewer = CodexReviewer(reviewer_workspace.name, 600, factory=Meter, instructions=TOOL_INSTRUCTIONS)
+            elif args.reviewer == "api":
                 reviewer = ApiReviewer(timeout=timeout, instructions=instructions)
             else:
                 reviewer_workspace = TemporaryDirectory(prefix="r1-review-")
                 reviewer = CodexReviewer(reviewer_workspace.name, timeout=timeout, instructions=instructions)
-        coordinator = GenerationController if generates else Coordinator
-        hybrid = coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
-                             release_policy=args.release_policy)
-        hybrid.task = args.task
+        if tool:
+            hybrid = ACGTool(args.task, args.condition, reviewer, client, health["checkpoint"], out)
+        else:
+            coordinator = GenerationController if generates else Coordinator
+            hybrid = coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
+                                 release_policy=args.release_policy)
+            hybrid.task = args.task
         config = evaluator.Args(
             seed=args.seed,
             status=task.status(args.condition),

@@ -14,6 +14,8 @@ from .r1_tool import predict_robot_action
 
 
 class ToolPolicy(Hybrid):
+    predict = staticmethod(predict_robot_action)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.tool_calls = self.direct_points = self.direct_ticks = self.review_ticks = 0
@@ -70,7 +72,7 @@ class ToolPolicy(Hybrid):
             return self._direct(points)
 
         start = time.monotonic()
-        chunk, preview, checkpoint = predict_robot_action(
+        chunk, preview, checkpoint = self.predict(
             session, args, obs, state, index, self.names, self.arms, skills)
         elapsed = time.monotonic() - start
         if self.checkpoint is not None and self.checkpoint != checkpoint:
