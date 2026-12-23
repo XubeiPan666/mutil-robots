@@ -13,7 +13,7 @@ from ..controller import write_json
 from ..kinematics import RobotArm, pose
 from ..reviewer import CodexReviewer, EFFORT, MODEL, png
 from ..upstream.transport import StdioAppServer
-from .generate import PROMPT, schema, validate
+from .generate import PROMPT, interpolate, schema, validate
 from .tasks import TASKS
 from .phases import CONTROLLERS
 from .serve_r1 import CONFIG as R1_CONFIG
@@ -94,23 +94,6 @@ def device():
     return pci[-12:].lower()
 
 
-def commands(plan, q, goal, dt):
-    joints = plan.bounded_step(dict(position=goal[:3], quaternion_wxyz=goal[3:7]), q)
-    if np.allclose(joints, q, atol=1e-6):
-        return [np.r_[joints, goal[7]]]
-    try:
-        _, path, *_ = plan.planner.TOPP(np.vstack([q, joints]), dt, verbose=False)
-    except RuntimeError as exc:
-        if "Fail to parameterize path" not in str(exc):
-            raise
-        # As in ACG, use the already bounded joint target when TOPP cannot interpolate.
-        print("TOPP fallback to bounded target", flush=True)
-        path = None
-    if path is None or not len(path):
-        path = [joints]
-    return [np.r_[point, goal[7]] for point in path]
-
-
 def run(env, args, writer, reviewer):
     from robofactory.planner.motionplanner import PandaArmMotionPlanningSolver
 
@@ -179,12 +162,9 @@ def run(env, args, writer, reviewer):
         before = steps
         issued = []
         for targets in chunk:
-            paths = [commands(arm, np.asarray(a.robot.get_qpos()).reshape(9)[:7], target, dt)
-                     for arm, a, target in zip(arms, agents, targets)]
             count += 1
             issued.append(targets[:, 7].tolist())
-            for j in range(max(map(len, paths))):
-                action = [p[min(j, len(p)-1)].astype(np.float32) for p in paths]
+            for action in interpolate(arms, agents, targets, dt):
                 obs, _, terminated, truncated, info = env.step(dict(zip(names, action)) if n > 1 else action[0])
                 steps += 1
                 camera = "head_camera_global" if n > 1 else "head_camera"
@@ -272,7 +252,9 @@ def main():
         if env.unwrapped._render_device.pci_string.lower() != pci:
             raise RuntimeError("Wrong render device")
         if hybrid:
-            if args.r1_controller in JOINT:
+            if args.r1_controller == "tool_call":
+                from .tool_schema import INSTRUCTIONS
+            elif args.r1_controller in JOINT:
                 from .hybrid import JOINT_INSTRUCTIONS as INSTRUCTIONS
             elif dynamic:
                 from .adaptive import INSTRUCTIONS

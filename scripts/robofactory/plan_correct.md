@@ -1,5 +1,38 @@
 # RoboFactory GPT planning and R1 review
 
+## GPT with optional R1 proposals
+
+Use `R1_CONTROLLER=tool_call` with `scripts/robofactory/eval_r1.sh`. The script
+defaults this controller to medium effort. Set `R1_GPT_EFFORT=low` for the
+paired comparison. Use a separate results directory for each setting. An R1
+server must be available even if GPT chooses direct control for a whole episode.
+
+At each observation GPT returns an ACT decision with a rationale and an
+assessment of the previous execution. It receives the same technique guidance
+as the adaptive controller and the available atomic skills per arm. It sees
+only sensor images, measured robot state, task information and execution history.
+
+* `direct` supplies 1–50 synchronized Cartesian waypoints. The pure GPT
+  interpolator can spend multiple control ticks on each waypoint.
+* `call_r1` selects one listed skill for each requested arm and null elsewhere.
+  One local batch produces 50 candidates per selected arm. With the simulation
+  paused, TOOL_REVIEW must approve, edit, retarget or replace these candidates.
+  All other arms receive timed GPT trajectories, including any holds. The
+  entire group executes 1–50 shared control ticks. A malformed review may be
+  corrected twice without repeating R1 inference or advancing the scene.
+
+Run the report with `--live-root --episodes 2` on the corresponding
+`tool_call/acg_wrist/steps_2500/320x240/live` directory. `tool_calls` counts
+batches and `r1_predictions` counts requested arms. `proposal_modes` excludes
+arms with no candidate. `direct_points` counts started waypoints, including
+an interrupted final waypoint. `direct_ticks` and `tool_ticks` count actual
+environment steps. For a tool call after a GPT-reported direct failure,
+`recovery_outcomes` records GPT's next assessment or the terminal episode
+outcome if no new observation follows. Only the simulator scores task success.
+The decision directory holds the ACT exchange, optional tool and review
+exchange, and actual execution. Candidate arrays follow the ordered arm
+names in `tool.json`. Executed arrays always include all arms.
+
 ## Adaptive review
 
 Set `R1_CONTROLLER=adaptive` to retain PLAN and the 50-point R1 preview while

@@ -5,7 +5,7 @@ from . import risk as risk_gate, semantic, temporal
 
 GATED = ("adaptive_uncertain", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
 JOINT = ("joint", "joint_uncertain", risk_gate.CONTROLLER, semantic.CONTROLLER, temporal.CONTROLLER)
-HYBRIDS = ("plan_correct", "adaptive", "joint", *GATED)
+HYBRIDS = ("plan_correct", "adaptive", "joint", "tool_call", *GATED)
 SAMPLES = 3
 POSITION_M = .03
 ROTATION_RAD = .20

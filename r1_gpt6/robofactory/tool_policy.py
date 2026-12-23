@@ -1,0 +1,130 @@
+"""GPT acts directly or requests a single batch of arm-specific proposals before motion."""
+from collections import Counter
+import json
+import time
+import uuid
+
+import numpy as np
+
+from ..controller import write_json
+from ..kinematics import pose
+from . import adaptive, generate, tool_schema
+from .hybrid import Hybrid
+from .r1_tool import predict_robot_action
+
+
+class ToolPolicy(Hybrid):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.tool_calls = self.direct_points = self.direct_ticks = self.review_ticks = 0
+        self.review_retries = 0
+        self.r1_seconds = 0.
+        self.checkpoint = None
+        self.skills = Counter()
+        self.responses = Counter()
+        self.outcomes = Counter()
+        self.recovery_outcomes = Counter()
+        self.recovering = False
+
+    def _request(self, req, schema, validate):
+        """Retry a malformed reply at the same observation, without repeating R1 inference."""
+        label = req["operation"]
+        prompt = json.dumps(req, allow_nan=False)
+        for attempt in range(3):
+            raw = self.ask(prompt, self.images if not attempt else {}, schema)
+            try:
+                return raw, validate(raw)
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+                write_json(self.folder / f"invalid_{label}_{attempt}.json", dict(error=str(exc), response=raw))
+                if attempt == 2:
+                    raise
+                self.retries += 1
+                if label == "TOOL_REVIEW":
+                    self.review_retries += 1
+                prompt = f"{label} validation failed: {exc}. Nothing executed. Correct the same response."
+
+    def decide(self, session, args, folder, obs, state, steps, index):
+        self.observe(folder, obs, steps, index)
+        self.state["current_bases"] = {k: pose(a.base) for k, a in zip(self.names, self.arms)}
+        cap = min(50, self.limit - steps)
+        req = dict(self.state, operation="ACT", request_id=uuid.uuid4().hex,
+                   choices=self.options, max_points=cap)
+        write_json(folder / "request.json", req)
+        act, (skills, points) = self._request(
+            req, tool_schema.act_schema(req), lambda raw: tool_schema.parse_act(req, raw))
+        write_json(folder / "act.json", act)
+        self.route = act["decision"]["action_type"]
+        self.prompts = skills
+        self.points_started = 0
+        self.corrections = {}
+        if self.recovering:
+            self.recovery_outcomes[act["previous_outcome"]] += 1
+        self.recovering = False
+        if self.previous:
+            previous = self.previous["action_type"]
+            self.outcomes[previous + ":" + act["previous_outcome"]] += 1
+            self.recovering = bool(previous == "direct" and act["previous_outcome"] == "failed" and skills)
+        if points is not None:
+            self.requested = len(points)
+            self.modes = dict.fromkeys(self.names, "direct")
+            return self._direct(points)
+
+        start = time.monotonic()
+        chunk, preview, checkpoint = predict_robot_action(
+            session, args, obs, state, index, self.names, self.arms, skills)
+        elapsed = time.monotonic() - start
+        if self.checkpoint is not None and self.checkpoint != checkpoint:
+            raise ValueError("R1 checkpoint changed within episode")
+        self.checkpoint = checkpoint
+        self.r1_seconds += elapsed
+        self.tool_calls += 1
+        self.skills.update(skills.values())
+        # Save only actual proposals in the same order as the names in instructions.
+        np.save(folder / "prediction.npy", chunk[:, [self.names.index(k) for k in skills]])
+        write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills)))
+        request = dict(self.state, operation="TOOL_REVIEW", stage="plan_correct",
+                       release_policy="adaptive", request_id=uuid.uuid4().hex,
+                       instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
+        write_json(folder / "review_request.json", request)
+        reply, (selected, self.corrections) = self._request(
+            request, tool_schema.review_schema(request),
+            lambda raw: adaptive.select(request, raw, chunk, self.arms))
+        write_json(folder / "review.json", reply)
+        self.requested = reply["steps"]
+        self.modes = {k: reply["arms"][k]["mode"] for k in self.names}
+        self.responses.update(self.modes[k] for k in skills)
+        self.changed += int(any(self.modes[k] != "student" for k in skills))
+        return selected
+
+    def _direct(self, points):
+        for targets in points:
+            self.points_started += 1
+            yield from generate.interpolate(self.arms, self.agents, targets, self.dt)
+
+    def record(self, actions, record):
+        ticks = len(actions)
+        if self.route == "direct":
+            self.direct_points += self.points_started
+            self.direct_ticks += ticks
+            record.update(requested_points=self.requested, executed_points=self.points_started)
+        else:
+            self.review_ticks += ticks
+            record.update(requested_steps=self.requested)
+        record.update(action_type=self.route, instructions=self.prompts, modes=self.modes, executed_steps=ticks)
+        self.last_grip = record["issued_grippers"][-1]
+        self.previous = dict(action_type=self.route, current_state=self.state["current_state"],
+                             current_eef=self.state["current_eef"], execution=record)
+        np.save(self.folder / "selected.npy", np.stack(actions))
+
+    def metrics(self, decisions, end):
+        recovery = self.recovery_outcomes.copy()
+        if self.recovering:
+            recovery["episode_" + end] += 1
+        return dict(calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total,
+                    gpt_reviews=self.tool_calls + self.review_retries, changed_decisions=self.changed,
+                    direct_decisions=decisions - self.tool_calls, tool_calls=self.tool_calls,
+                    direct_points=self.direct_points, direct_ticks=self.direct_ticks, tool_ticks=self.review_ticks,
+                    r1_predictions=sum(self.skills.values()), checkpoint=self.checkpoint, r1_seconds=self.r1_seconds,
+                    tool_skills=dict(self.skills), proposal_modes=dict(self.responses),
+                    previous_outcomes=dict(self.outcomes), tool_after_failed_direct=sum(recovery.values()),
+                    recovery_outcomes=dict(recovery))

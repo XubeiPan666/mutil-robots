@@ -122,7 +122,11 @@ def select(req, reply, chunk, arms):
         raise ValueError("Review ID or arm layout mismatch")
     if not reply["reason"].strip():
         raise ValueError("Review needs a reason")
-    changed = any(a["mode"] != "student" for a in reply["arms"].values())
+    # Arms without a requested proposal must generate. This is not a takeover.
+    candidates = set(req["instructions"]) if req.get("operation") == "TOOL_REVIEW" else set(names)
+    if any(reply["arms"][k]["mode"] != "generate" for k in set(names) - candidates):
+        raise ValueError("Only generate is valid without an R1 proposal")
+    changed = any(reply["arms"][k]["mode"] != "student" for k in candidates)
     # Apply the original observed-failure/wrong-intent gate to all takeovers.
     validate_assessment(dict(reply, mode="edit" if changed else "student"), req)
     selected = chunk[:steps].copy()

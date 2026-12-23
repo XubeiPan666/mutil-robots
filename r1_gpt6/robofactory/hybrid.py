@@ -109,7 +109,7 @@ class Hybrid:
         write_json(self.folder / "usage.json", dict(total=self.reviewer.rpc.total, limits=self.reviewer.rpc.limits))
         return reply
 
-    def plan(self, folder, obs, steps, index):
+    def observe(self, folder, obs, steps, index):
         self.folder = folder
         self.arms = [RobotArm(p, a) for p, a in zip(self.solver.planner, self.agents)]
         if self.last_grip is None:
@@ -129,6 +129,9 @@ class Hybrid:
         )
         if self.dynamic:
             self.state["skill_guidance"] = self.technique
+
+    def plan(self, folder, obs, steps, index):
+        self.observe(folder, obs, steps, index)
         if self.joint and index > 0:
             write_json(folder / "plan.json", dict(self.prompts, source="carry"))
             return [self.prompts[k] for k in self.names]

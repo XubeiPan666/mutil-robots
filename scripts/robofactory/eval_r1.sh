@@ -21,6 +21,9 @@ done
 mkdir "$output"
 checkpoint=${R1_CHECKPOINT:-$ws/checkpoints/pi05_robofactory_r1_atomic_v2/R1-RoboFactory-11Tasks-A6000/29999}
 export PROJECT_WS="$ws"
+if [[ "${R1_CONTROLLER:-legacy}" = tool_call ]]; then
+    export R1_GPT_EFFORT="${R1_GPT_EFFORT:-medium}"
+fi
 if [[ "$checkpoint" == */pi05_robofactory_r1_skill_lora_atomic_v3/* ]]; then
     export RF_R1_CONFIG=pi05_robofactory_r1_skill_lora_atomic_v3
 fi
@@ -72,7 +75,7 @@ if [[ -n "${RF_MAX_SIM_STEPS:-}" ]]; then args+=(--max-sim-steps "$RF_MAX_SIM_ST
 if [[ "${R1_CONTROLLER:-legacy}" = plan_correct || "${R1_CONTROLLER:-legacy}" = adaptive || "${R1_CONTROLLER:-legacy}" = joint ||
       "${R1_CONTROLLER:-legacy}" = adaptive_uncertain || "${R1_CONTROLLER:-legacy}" = joint_uncertain ||
       "${R1_CONTROLLER:-legacy}" = joint_risk || "${R1_CONTROLLER:-legacy}" = joint_semantic ||
-      "${R1_CONTROLLER:-legacy}" = joint_temporal ]]; then
+      "${R1_CONTROLLER:-legacy}" = joint_temporal || "${R1_CONTROLLER:-legacy}" = tool_call ]]; then
     unset OPENAI_API_KEY xb_OPENAI_API_KEY
     export PATH="$ws/tools/bin:$PATH" NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 fi

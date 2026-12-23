@@ -29,15 +29,18 @@ def frames(obs, n):
     return np.stack([obs["sensor_data"][name]["rgb"][0].cpu().numpy() for name in views])
 
 
-def infer(session, args, state, cameras, prompts, draw):
+def infer(session, args, state, cameras, prompts, draw, *, arm_indices=None):
     payload = io.BytesIO()
+    subset = {} if arm_indices is None else dict(arm_indices=arm_indices)
     np.savez(payload, states=state, cameras=cameras, prompts=prompts,
-             seed=args.seed, decision=draw)
+             seed=args.seed, decision=draw, **subset)
     response = session.post(f"http://127.0.0.1:{args.r1_port}/infer", data=payload.getvalue(), timeout=300)
     response.raise_for_status()
     result = response.json()
     chunk = np.asarray(result["actions"], dtype=np.float32)
-    if chunk.shape != (50, len(state), 8) or not np.isfinite(chunk).all():
+    if arm_indices is not None and result.get("arm_indices") != arm_indices:
+        raise ValueError("R1 response arm IDs do not match request")
+    if chunk.shape != (50, len(prompts), 8) or not np.isfinite(chunk).all():
         raise ValueError("Invalid action response")
     return chunk, result["checkpoint"]
 
@@ -63,10 +66,15 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
         agents = env.unwrapped.agent.agents if n > 1 else [env.unwrapped.agent]
         solver = PandaArmMotionPlanningSolver(env, vis=False, is_multi_agent=n > 1,
                                               base_pose=[a.robot.pose for a in agents])
-        hybrid = Hybrid(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
-                        dynamic=args.r1_controller != "plan_correct", joint=args.r1_controller in JOINT,
-                        risk=args.r1_controller == CONTROLLER, semantic=args.r1_controller == semantic.CONTROLLER,
-                        temporal=args.r1_controller == temporal.CONTROLLER)
+        if args.r1_controller == "tool_call":
+            from .tool_policy import ToolPolicy
+            policy_cls = ToolPolicy
+        else:
+            policy_cls = Hybrid
+        hybrid = policy_cls(args.task, reviewer, names, solver, agents, 1 / env.unwrapped.control_freq, limit,
+                            dynamic=args.r1_controller != "plan_correct", joint=args.r1_controller in JOINT,
+                            risk=args.r1_controller == CONTROLLER, semantic=args.r1_controller == semantic.CONTROLLER,
+                            temporal=args.r1_controller == temporal.CONTROLLER)
     else:
         controller = CONTROLLERS[args.r1_controller](args.task, state)
     with requests.Session() as session:
@@ -76,30 +84,34 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
         while not end:
             folder = args.output / f"decision_{calls:04d}"
             folder.mkdir()
-            prompts = hybrid.plan(folder, obs, steps, calls) if hybrid else controller.phase["prompts"]
-            # One optional skill change. Reuse the observation, decision seed and
-            # control budget. A skill change always requires a new review.
-            cameras = frames(obs, n)
-            for after_switch in (False, True):
-                draws = draw_ids(calls) if gated else [calls]
-                samples = []
-                for draw in draws:
-                    chunk, checkpoint = infer(session, args, state, cameras, prompts, draw)
-                    samples.append(chunk)
-                if gated:
-                    chunk, selected = hybrid.screen(np.stack(samples), after_switch=after_switch)
-                else:
-                    selected = hybrid.review(chunk, after_switch=after_switch) if hybrid else chunk[:args.r1_prefix]
-                if selected is not None:
-                    break
-                np.save(folder / "discarded_prediction.npy", chunk)
-                prompts = [hybrid.prompts[k] for k in names]
+            if args.r1_controller == "tool_call":
+                selected = hybrid.decide(session, args, folder, obs, state, steps, calls)
+                record = dict(state=state.tolist(), start=steps)
             else:
-                raise RuntimeError("Missing review after skill switch")
+                prompts = hybrid.plan(folder, obs, steps, calls) if hybrid else controller.phase["prompts"]
+                # One optional skill change. Reuse the observation, decision seed and
+                # control budget. A skill change always requires a new review.
+                cameras = frames(obs, n)
+                for after_switch in (False, True):
+                    draws = draw_ids(calls) if gated else [calls]
+                    samples = []
+                    for draw in draws:
+                        chunk, checkpoint = infer(session, args, state, cameras, prompts, draw)
+                        samples.append(chunk)
+                    if gated:
+                        chunk, selected = hybrid.screen(np.stack(samples), after_switch=after_switch)
+                    else:
+                        selected = hybrid.review(chunk, after_switch=after_switch) if hybrid else chunk[:args.r1_prefix]
+                    if selected is not None:
+                        break
+                    np.save(folder / "discarded_prediction.npy", chunk)
+                    prompts = [hybrid.prompts[k] for k in names]
+                else:
+                    raise RuntimeError("Missing review after skill switch")
+                record = dict(phase=None if hybrid else controller.index+1, prompts=prompts,
+                              state=state.tolist(), start=steps)
+                np.save(folder / "prediction.npy", chunk)
             calls += 1
-            record = dict(phase=None if hybrid else controller.index+1, prompts=prompts,
-                          state=state.tolist(), start=steps)
-            np.save(folder / "prediction.npy", chunk)
             widths = []
             issued = []
             for index, target in enumerate(selected):
@@ -139,6 +151,9 @@ def run_r1(env, args, writer, reviewer=None, *, limit):
             write_json(folder / "execution.json", record)
             if transition:
                 print(f"step {steps}: {transition} -> phase {controller.index+1}", flush=True)
+    if args.r1_controller == "tool_call":
+        return dict(success=end == "success", reason=end, limit=limit, steps=steps,
+                    decisions=calls, **hybrid.metrics(calls, end))
     if hybrid:
         metrics = hybrid.metrics(calls)
         if hybrid.semantic:
