@@ -15,6 +15,7 @@ from .r1_tool import predict_robot_action
 
 class ToolPolicy(Hybrid):
     predict = staticmethod(predict_robot_action)
+    parse_act = staticmethod(tool_schema.parse_act)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -53,7 +54,7 @@ class ToolPolicy(Hybrid):
                    choices=self.options, max_points=cap)
         write_json(folder / "request.json", req)
         act, (skills, points) = self._request(
-            req, tool_schema.act_schema(req), lambda raw: tool_schema.parse_act(req, raw))
+            req, tool_schema.act_schema(req), lambda raw: self.parse_act(req, raw))
         write_json(folder / "act.json", act)
         self.route = act["decision"]["action_type"]
         self.prompts = skills

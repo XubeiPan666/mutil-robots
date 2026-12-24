@@ -172,3 +172,12 @@ ACG uses paired inference even for a single requested arm. Only requested propos
 The other arm must use generated waypoints. Both routes use interpolated motion, so 1–50 waypoints
 can take more than 50 simulation ticks. Metrics count one paired request as one R1 prediction.
 The main score is environment task_success. Inspect the separate tracker for milestone compliance.
+
+For Stack Bowls, the prompt describes the tray and nesting tolerances. The policy receives
+no live bowl coordinates or subgoal flags. A generated opening command more than 2 cm from
+its target keeps the previous grip for one bounded waypoint and returns for a new observation.
+This applies to direct and per-arm generate only. See `execution.json` for `deferred_release`.
+After one stationary, open-gripper settling turn, the next ACT must propose motion or invoke
+R1. If the final response after two retries still requests the same hold, `repeated_hold`
+counts as an unsuccessful episode. Partial runs from earlier code should stay in a separate
+output directory for comparisons.
