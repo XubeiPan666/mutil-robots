@@ -14,25 +14,41 @@ from r1_gpt6.robofactory.tasks import TASKS
 TCP = [0., 0., .2, 1., 0., 0., 0., -1.]
 
 
+def manual_routes(options):
+    return {name: dict(route="uncovered", skill=None, subgoal="inspect", reason="occluded")
+            for name in options}
+
+
 @pytest.mark.parametrize("task", TASKS)
 def test_route(task):
     options = hybrid.choices(task)
     req = dict(choices=options, max_points=2, request_id="id", step_id=0)
-    reply = dict(request_id="id", previous_outcome="not_started", reason="move",
+    reply = dict(request_id="id", previous_outcome="not_started", reason="move", visual_evidence="occluded",
+                 routing=manual_routes(options),
                  decision=dict(action_type="direct", points=[TCP * len(options)]))
     assert tool_schema.parse_act(req, reply)[1].shape == (1, len(options), 8)
     reply["decision"]["points"] *= 3
     with pytest.raises(ValueError):
         tool_schema.parse_act(req, reply)
-    skills = dict.fromkeys(options)
-    reply["decision"] = dict(action_type="call_r1", skills=skills)
+    reply["decision"] = dict(action_type="call_r1")
     name = list(options)[-1]
-    for invalid in (None, "unknown skill"):
-        skills[name] = invalid
+    arm = reply["routing"][name]
+    for route, skill in [("uncovered", None), ("r1", None), ("r1", "unknown skill"), ("uncovered", options[name][0])]:
+        arm.update(route=route, skill=skill)
         with pytest.raises(ValueError):
             tool_schema.parse_act(req, reply)
-    skills[name] = options[name][0]
-    assert tool_schema.parse_act(req, reply) == ({name: skills[name]}, None)
+    arm.update(route="r1", skill=options[name][0])
+    assert tool_schema.parse_act(req, reply) == ({name: arm["skill"]}, None)
+    reply["decision"] = dict(action_type="direct", points=[TCP * len(options)])
+    with pytest.raises(ValueError):
+        tool_schema.parse_act(req, reply)
+    arm.update(route="recovery", reason=" ")
+    with pytest.raises(ValueError):
+        tool_schema.parse_act(req, reply)
+    arm["reason"] = "fingers jammed under rim"
+    assert tool_schema.parse_act(req, reply)[0] == {}
+    with pytest.raises(ValueError):
+        tool_schema.parse_act(req, dict(reply, visual_evidence=" "))
     reply["request_id"] = "stale"
     with pytest.raises(ValueError):
         tool_schema.parse_act(req, reply)
@@ -140,13 +156,15 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
             if op == "ACT":
                 assert "student_eef_trajectory" not in req
                 if not actions or direct_only:
-                    return dict(request_id=self.rid, reason="approach",
+                    return dict(request_id=self.rid, reason="approach", visual_evidence="occluded",
+                                routing=manual_routes(names),
                                 previous_outcome="progressing" if actions else "not_started",
                                 decision=dict(action_type="direct", points=[TCP * 2]))
                 assert req["previous"]["execution"]["executed_steps"] == 2
+                routing = manual_routes(names)
+                routing[names[1]].update(route="r1", skill=req["choices"][names[1]][0], reason="retry grasp")
                 return dict(request_id=self.rid, previous_outcome="failed", reason="retry",
-                            decision=dict(action_type="call_r1", skills={
-                                names[0]: None, names[1]: req["choices"][names[1]][0]}))
+                            routing=routing, visual_evidence="missed grasp", decision=dict(action_type="call_r1"))
             assert len(actions) == 2 and req["prefix_cap"] == 2
             assert list(req["student_eef_trajectory"]) == [names[1]]
             assert len(req["student_eef_trajectory"][names[1]]) == 50

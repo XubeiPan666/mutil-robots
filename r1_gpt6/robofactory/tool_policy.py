@@ -15,7 +15,6 @@ from .r1_tool import predict_robot_action
 
 class ToolPolicy(Hybrid):
     predict = staticmethod(predict_robot_action)
-    parse_act = staticmethod(tool_schema.parse_act)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -23,6 +22,7 @@ class ToolPolicy(Hybrid):
         self.review_retries = 0
         self.r1_seconds = 0.
         self.checkpoint = None
+        self.arm_routes = Counter()
         self.skills = Counter()
         self.responses = Counter()
         self.outcomes = Counter()
@@ -51,12 +51,13 @@ class ToolPolicy(Hybrid):
         self.state["current_bases"] = {k: pose(a.base) for k, a in zip(self.names, self.arms)}
         cap = min(50, self.limit - steps)
         req = dict(self.state, operation="ACT", request_id=uuid.uuid4().hex,
-                   choices=self.options, max_points=cap)
+                   strategy=tool_schema.STRATEGY, choices=self.options, max_points=cap)
         write_json(folder / "request.json", req)
         act, (skills, points) = self._request(
-            req, tool_schema.act_schema(req), lambda raw: self.parse_act(req, raw))
+            req, tool_schema.act_schema(req), lambda raw: tool_schema.parse_act(req, raw))
         write_json(folder / "act.json", act)
         self.route = act["decision"]["action_type"]
+        self.arm_routes.update(arm["route"] for arm in act["routing"].values())
         self.prompts = skills
         self.points_started = 0
         self.corrections = {}
@@ -87,7 +88,7 @@ class ToolPolicy(Hybrid):
         write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills)))
         request = dict(self.state, operation="TOOL_REVIEW", stage="plan_correct",
                        release_policy="adaptive", request_id=uuid.uuid4().hex,
-                       instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
+                       routing=act["routing"], instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
         write_json(folder / "review_request.json", request)
         reply, (selected, self.corrections) = self._request(
             request, tool_schema.review_schema(request),
@@ -123,7 +124,8 @@ class ToolPolicy(Hybrid):
         recovery = self.recovery_outcomes.copy()
         if self.recovering:
             recovery["episode_" + end] += 1
-        return dict(calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total,
+        return dict(tool_strategy=tool_schema.STRATEGY, arm_routes=dict(self.arm_routes),
+                    calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total,
                     gpt_reviews=self.tool_calls + self.review_retries, changed_decisions=self.changed,
                     direct_decisions=decisions - self.tool_calls, tool_calls=self.tool_calls,
                     direct_points=self.direct_points, direct_ticks=self.direct_ticks, tool_ticks=self.review_ticks,

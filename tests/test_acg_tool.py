@@ -5,11 +5,16 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from r1_gpt6.acg_tool import ACGTool, BowlPolicy, NAMES, RepeatedHold, task_spec
+from r1_gpt6.acg_tool import ACGTool, NAMES, PairedPolicy, task_spec
 from r1_gpt6.controller import CAMERAS
 from r1_gpt6.generate_batch import completed
 from r1_gpt6.robofactory import hybrid
 from r1_gpt6.tasks import TASKS
+
+
+def manual_routes():
+    return {name: dict(route="uncovered", skill=None, subgoal="inspect", reason="need a side view")
+            for name in NAMES}
 
 
 def test_all_conditions_have_stable_vocab_and_distinct_goals():
@@ -52,10 +57,14 @@ def test_direct_then_one_arm_review_on_last_tick(monkeypatch, tmp_path):
         assert len(images) == (3 if not commands else 6)
         reply = dict(request_id=req["request_id"], reason="move")
         if not commands:
-            return dict(reply, previous_outcome="not_started", decision=dict(action_type="direct", points=[tcp*2]))
+            return dict(reply, previous_outcome="not_started", visual_evidence="occluded",
+                        routing=manual_routes(), decision=dict(action_type="direct", points=[tcp*2]))
         if req["operation"] == "ACT":
-            return dict(reply, previous_outcome="progressing", decision=dict(action_type="call_r1",
-                        skills={NAMES[0]: None, NAMES[1]: "Pick up the green cube."}))
+            routing = manual_routes()
+            routing[NAMES[1]] = dict(route="r1", skill="Pick up the green cube.", subgoal="pick", reason="clear")
+            return dict(reply, previous_outcome="progressing", visual_evidence="green cube visible",
+                        routing=routing, decision=dict(action_type="call_r1"))
+        assert req["routing"][NAMES[1]]["skill"] == "Pick up the green cube."
         assert req["prefix_cap"] == 1 and list(req["student_eef_trajectory"]) == [NAMES[1]]
         assert len(req["student_eef_trajectory"][NAMES[1]]) == 50
         assessment = dict(task_progress=dict(verified_completed=[], currently_attempting="pick", remaining=[]),
@@ -77,6 +86,7 @@ def test_direct_then_one_arm_review_on_last_tick(monkeypatch, tmp_path):
     assert calls == ["ACT", "ACT", "R1", "TOOL_REVIEW"]
     assert metrics["sim_steps"] == 2 and metrics["task_success"]
     assert metrics["gpt_calls"] == 3 and metrics["tool_calls"] == 1
+    assert metrics["arm_routes"] == {"uncovered": 3, "r1": 1}
     assert commands[-1][NAMES[0]][0] == 0 and commands[-1][NAMES[1]][0] == 1
 
 
@@ -90,58 +100,35 @@ def test_no_r1_calls_does_not_mix_with_pure_gpt_results(tmp_path):
 def bowl_policy():
     solver = NS(planner=[None, None])
     agent = NS(robot=NS(get_qpos=lambda: np.zeros(9)), tcp=NS(pose=NS(p=np.zeros((1, 3)))))
-    policy = BowlPolicy("stack_bowls", None, list(NAMES), solver, [agent, agent], .05, 4000,
+    policy = PairedPolicy("stack_bowls", None, list(NAMES), solver, [agent, agent], .05, 4000,
                         dynamic=True, task_spec=task_spec("stack_bowls", "sync"))
     policy.arms = [NS(bounded_step=lambda goal, q: q)] * 2
     policy.points_started = 0
-    policy.grip = [-1., 1.]
-    policy.deferred = {}
+    policy.last_grip = [-1., 1.]
     return policy
 
 
-@pytest.mark.parametrize("distance, opens", [(.0, True), (.02, True), (.0393, False), (.2354, False)])
-def test_generated_open_checks_actual_tcp_and_cuts_suffix(distance, opens):
+@pytest.mark.parametrize("route", ["direct", "call_r1"])
+def test_bowl_regrasp_opens_then_closes_even_with_tracking_lag(route, monkeypatch):
     policy = bowl_policy()
-    point = np.array([[distance, 0, 0, 1, 0, 0, 0, 1], [0, 0, 0, 1, 0, 0, 0, 1.]])
-    commands = list(policy._direct(np.stack([point, point])))
-    assert len(commands) == (2 if opens else 1)
-    assert commands[0][:, 7].tolist() == ([1., 1.] if opens else [-1., 1.])
-    if not opens:
-        assert policy.deferred[NAMES[0]]["distance_m"] == pytest.approx(distance)
+    monkeypatch.setitem(sys.modules, "r1_gpt6.execution", NS(waypoint_commands=lambda p, q, t: [t]))
+    policy.route = route
+    point = np.array([[.035, 0, 0, 1, 0, 0, 0, 1], [0, 0, 0, 1, 0, 0, 0, 1.]])
+    points = np.stack([point, point])
+    points[1, 0, 7] = -1
+    if route == "direct":
+        selected = policy._direct(points)
+    else:
+        policy.modes = dict(zip(NAMES, ("generate", "student")))
+        policy.corrections = {0: (policy.arms[0], [dict(position=row[0, :3]) for row in points])}
+        selected = np.zeros_like(points)
+        selected[:, :, 7] = points[:, :, 7]
+    commands = list(policy.control_ticks(selected))
+    assert [cmd[:, 7].tolist() for cmd in commands] == [[1., 1.], [-1., 1.]]
+    assert policy.points_started == 2
 
 
-def test_review_generate_protects_grip_but_student_is_unchanged():
-    policy = bowl_policy()
-    policy.modes = dict(zip(NAMES, ("generate", "student")))
-    policy.corrections = {0: (policy.arms[0], [dict(position=np.array([.1, 0, 0]))])}
-    target = np.ones((2, 8))
-    policy.prepare_target(target, 0, np.zeros((2, 7)))
-    assert target[0, 7] == -1
-    np.testing.assert_array_equal(target[1], np.ones(8))
-
-
-def test_one_settling_turn_then_replan_or_call_r1():
-    policy = bowl_policy()
-    policy.grip = [1., 1.]
-    pose = dict(position=[0, 0, 0], quaternion_wxyz=[1, 0, 0, 0])
-    req = dict(request_id="r", choices=policy.options, current_eef=dict.fromkeys(NAMES, pose),
-               step_id=14, max_points=50)
-    point = [0, 0, 0, -1, 0, 0, 0, 1] * 2
-    reply = dict(request_id="r", reason="hold", previous_outcome="progressing",
-                 decision=dict(action_type="direct", points=[point]))
-    policy.parse_act(req, reply)
-    assert policy.settling
-    req["replan"] = "recheck"
-    with pytest.raises(RepeatedHold):
-        policy.parse_act(req, reply)
-    point[0] = .02
-    policy.parse_act(req, reply)
-    assert not policy.settling
-    reply["decision"] = dict(action_type="call_r1", skills={NAMES[0]: "Pick up the bowl.", NAMES[1]: None})
-    assert policy.parse_act(req, reply)[0] == {NAMES[0]: "Pick up the bowl."}
-
-
-def test_repeated_holds_are_scored_without_replaying_the_same_command(monkeypatch, tmp_path):
+def test_repeated_holds_use_normal_episode_budget(monkeypatch, tmp_path):
     agent = NS(robot=NS(get_qpos=lambda: np.zeros(9)))
     planner = NS(planner=[None, None], env_agent=[agent, agent])
     arm = NS(q=np.ones(9), measured=np.eye(4), base=np.eye(4), bounded_step=lambda goal, q: q)
@@ -157,15 +144,15 @@ def test_repeated_holds_are_scored_without_replaying_the_same_command(monkeypatc
             requests.append(json.loads(prompt))
         req = requests[-1]
         assert "object_pose" not in req and "info" not in req
-        return dict(request_id=req["request_id"], reason="done", previous_outcome=(
-            "not_started" if req["step_id"] == 0 else "progressing"),
-            decision=dict(action_type="direct", points=[[0, 0, 0, 1, 0, 0, 0, 1]*2]))
+        return dict(request_id=req["request_id"], reason="hold", visual_evidence="tray occluded",
+                    routing=manual_routes(), previous_outcome="not_started" if req["step_id"] == 0 else "progressing",
+                    decision=dict(action_type="direct", points=[[0, 0, 0, 1, 0, 0, 0, 1]*2]))
 
     reviewer = NS(review_content=ask, rpc=NS(total=0, limits=None))
     env = NS(unwrapped=NS(control_freq=20), step=lambda _: ({}, 0, False, False, dict(success=False)))
     tool = ACGTool("stack_bowls", "sync", reviewer, None, "29999", tmp_path)
     metrics = tool.run(NS(seed=1000, status="", phase_config=""), env, planner, "bowl", None,
-                       example, lambda *_: example, 10)
-    assert "replan" in requests[1]
-    assert metrics["sim_steps"] == 1 and metrics["gpt_calls"] == 4
-    assert not metrics["task_success"] and metrics["end_reason"] == "repeated_hold"
+                       example, lambda *_: example, 3)
+    assert len(requests) == metrics["gpt_calls"] == metrics["sim_steps"] == 3
+    assert metrics["end_reason"] == "max_sim_steps" and not metrics["task_success"]
+    assert all("replan" not in req for req in requests)

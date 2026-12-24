@@ -174,10 +174,15 @@ can take more than 50 simulation ticks. Metrics count one paired request as one 
 The main score is environment task_success. Inspect the separate tracker for milestone compliance.
 
 For Stack Bowls, the prompt describes the tray and nesting tolerances. The policy receives
-no live bowl coordinates or subgoal flags. A generated opening command more than 2 cm from
-its target keeps the previous grip for one bounded waypoint and returns for a new observation.
-This applies to direct and per-arm generate only. See `execution.json` for `deferred_release`.
-After one stationary, open-gripper settling turn, the next ACT must propose motion or invoke
-R1. If the final response after two retries still requests the same hold, `repeated_hold`
-counts as an unsuccessful episode. Partial runs from earlier code should stay in a separate
-output directory for comparisons.
+no live bowl coordinates or subgoal flags. Both `direct` and per-arm `generate` use the
+shared gripper commands, including opening before a regrasp. TCP tracking error does not
+override the grip or truncate the action sequence.
+
+Both benchmarks use the same skill_first policy in tool_call. Each act.json records
+current visual evidence and a subgoal, route, skill and justification for each arm.
+Matched skills go to R1 in one batch. For uncovered subgoals or observed recovery
+needs GPT supplies points, either directly for all arms or during the joint review.
+An aligned approach may continue across multiple 50-point predictions. GPT chooses
+how many points to execute each round. Neither benchmark interrupts repeated holds.
+The arm_routes metric counts arm decisions, while tool_calls counts batches.
+Use a fresh output directory when switching strategies.

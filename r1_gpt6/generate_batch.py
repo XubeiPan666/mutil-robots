@@ -152,7 +152,9 @@ def main():
                         max_sim_steps=args.max_sim_steps, reviewer=args.reviewer, model=MODEL, effort=EFFORT)
         if args.stage == "tool_call":
             from .rollout import R1Client
-            settings.update(stage=args.stage, checkpoint=R1Client(f"http://127.0.0.1:{args.port}").health_check()["checkpoint"])
+            from .robofactory.tool_schema import STRATEGY
+            settings.update(stage=args.stage, tool_strategy=STRATEGY,
+                            checkpoint=R1Client(f"http://127.0.0.1:{args.port}").health_check()["checkpoint"])
     seeds = range(settings["first_seed"], settings["first_seed"] + settings["episodes"])
     groups = [(task, condition, root / task / condition) for task, condition in settings["cases"]]
     if not args.report_only:

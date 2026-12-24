@@ -8,7 +8,6 @@ import yaml
 
 from .controller import CAMERAS, write_json
 from .reviewer import png
-from .robofactory import generate
 from .robofactory.tool_policy import ToolPolicy
 from .robofactory.tool_schema import INSTRUCTIONS
 from .tasks import TASKS
@@ -17,10 +16,7 @@ NAMES = ("panda-0", "panda-1")
 CONFIG = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory/script/MACG"
 TOOL_INSTRUCTIONS = INSTRUCTIONS.replace(
     "head_camera_agentN belongs to panda-N.",
-    "global_image is shared. image_agentN is the wrist camera on panda-N. "
-    "Every new ACT means the episode is still unsolved. Success ends execution automatically. "
-    "If the scene looks finished, recheck both wrist views and the global view for a missed condition. "
-    "Use measured poses, not intended waypoints, to assess what actually happened."
+    "global_image is shared. image_agentN is the wrist camera on panda-N."
 ).replace(
     "Each step is one control tick", "Each step is one interpolated waypoint (one or more control ticks)"
 ).replace("per tick", "per waypoint").replace(" ticks, close", " waypoints, close")
@@ -42,7 +38,7 @@ def task_spec(task, condition):
     sync = condition in ("sync", "syncreorder")
     first, second = (1, 0) if condition in ("reorder", "syncreorder") else (0, 1)
     if task in ("stack_cubes", "stack_bowls", "place_burger_fries"):
-        items = {"stack_cubes": ("blue cube", "green cube"), "stack_bowls": ("left bowl", "right bowl"),
+        items = {"stack_cubes": ("blue cube", "green cube"), "stack_bowls": ("bowl initially beside panda-0", "bowl initially beside panda-1"),
                  "place_burger_fries": ("burger", "fries")}[task]
         goal = f"Panda-0 handles the {items[0]}, panda-1 the {items[1]}. "
         goal += ("Pick both up concurrently before placing either. " if sync else
@@ -54,8 +50,8 @@ def task_spec(task, condition):
             goal += f"Place the {items[first]} on the {base}, then stack the {items[second]} on it. Release both."
         technique = "Keep any held item secure while waiting. Clear the other gripper before descending."
         if task == "stack_bowls":
-            goal += (f" Track identity by original side. Bottom = original {items[first]}, "
-                     f"top = original {items[second]}. The bottom bowl center must be within "
+            goal += (f" Track identity by robot, not image left/right. Bottom = {items[first]}, "
+                     f"top = {items[second]}. The bottom bowl center must be within "
                      "5 cm along world X and 9 cm along world Y of the tray center. "
                      "Nest the top bowl centrally, 2.2 to 4.2 cm above the bottom bowl center "
                      "with horizontal center distance at most about 11.8 cm. Release both rims.")
@@ -65,9 +61,7 @@ def task_spec(task, condition):
                 "After placing the base, verify its centering before stacking. Two separate blue "
                 "circles, or a bowl beside the tray, require repositioning. A single visible bowl "
                 "does not prove nesting. Look for the other bowl at its original site and on the table. "
-                "Use a different wrist viewpoint if occluded. In direct or generate, approach closed, "
-                "then open at the same pose. If over 2 cm away, the executor keeps the grip, "
-                "advances one bounded waypoint and returns for replanning. Do not assume release."
+                "Use a different wrist viewpoint if occluded."
             )
     elif task == "push_cubes":
         goal = "Panda-0 pushes the blue cube, panda-1 the green cube, both into the marked region. "
@@ -94,8 +88,6 @@ def task_spec(task, condition):
 
 
 class PairedPolicy(ToolPolicy):
-    deferred = None
-
     def camera_images(self, obs):
         return {key: png(obs[key]) for key in CAMERAS}
 
@@ -119,9 +111,6 @@ class PairedPolicy(ToolPolicy):
                 chunk[:, i] = 0
         return chunk, preview, checkpoint
 
-    def prepare_target(self, target, index, measured):
-        self.resolve(target, index, measured)
-
     def control_ticks(self, selected):
         from .execution import waypoint_commands
 
@@ -130,85 +119,13 @@ class PairedPolicy(ToolPolicy):
             return
         for i, target in enumerate(selected):
             measured = np.stack([np.asarray(a.robot.get_qpos()).reshape(9)[:7] for a in self.agents])
-            self.prepare_target(target, i, measured)
+            self.resolve(target, i, measured)
             paths = [waypoint_commands(plan, measured[j] if i == 0 or j in self.corrections
                                        else selected[i-1, j, :7], target[j])
                      for j, plan in enumerate(self.solver.planner)]
             self.points_started += 1
             for tick in range(max(map(len, paths))):
                 yield np.stack([p[min(tick, len(p)-1)] for p in paths])
-            if self.deferred:
-                break
-
-
-class RepeatedHold(ValueError):
-    """Both released arms were commanded to wait again after a settling turn."""
-
-
-class BowlPolicy(PairedPolicy):
-    """Protect generated releases and reobserve on tracking lag, without object state."""
-
-    # One Cartesian update is bounded to 2 cm. Replan if opening would precede arrival.
-    release_tolerance_m = .02
-
-    def observe(self, folder, obs, steps, index):
-        super().observe(folder, obs, steps, index)
-        self.deferred = {}
-        self.grip = list(self.last_grip)
-        self.settling = False
-        if self.previous and self.previous["execution"]["settling"]:
-            self.state["replan"] = (
-                "The last two-arm hold did not finish the task. Do not wait again. "
-                "Identify each original bowl in the current images. Reposition a misplaced bowl, "
-                "move a wrist for a better view or request an appropriate R1 skill."
-            )
-
-    def parse_act(self, req, raw):
-        skills, points = super().parse_act(req, raw)
-        if points is not None:
-            self.settling = all(
-                self.grip[i] > 0 and np.all(np.abs(points[:, i, 7] - self.grip[i]) < .01)
-                and np.all(np.linalg.norm(points[:, i, :3] - pose["position"], axis=1) < .001)
-                and np.all(np.abs(points[:, i, 3:7] @ pose["quaternion_wxyz"]) > np.cos(np.deg2rad(.5)))
-                for i, pose in enumerate(req["current_eef"][k] for k in self.names)
-            )
-            if self.settling and "replan" in req:
-                raise RepeatedHold(req["replan"])
-        else:
-            self.settling = False
-        return skills, points
-
-    def check_open(self, i, position, grip):
-        if self.grip[i] <= 0 < grip:
-            actual = np.asarray(self.agents[i].tcp.pose.p, dtype=float).reshape(3)
-            distance = float(np.linalg.norm(actual - position))
-            if distance > self.release_tolerance_m:
-                self.deferred[self.names[i]] = dict(target_m=np.asarray(position).tolist(), measured_m=actual.tolist(),
-                                                    distance_m=distance, action="kept grip, replan")
-                return self.grip[i]
-        self.grip[i] = float(grip)
-        return grip
-
-    def _direct(self, points):
-        for targets in points:
-            targets = targets.copy()
-            for i, target in enumerate(targets):
-                target[7] = self.check_open(i, target[:3], target[7])
-            self.points_started += 1
-            yield from generate.interpolate(self.arms, self.agents, targets, self.dt)
-            if self.deferred:
-                break
-
-    def prepare_target(self, target, index, measured):
-        super().prepare_target(target, index, measured)
-        for i, name in enumerate(self.names):
-            if self.modes[name] == "generate":
-                goal = self.corrections[i][1][index]
-                target[i, 7] = self.check_open(i, goal["position"], target[i, 7])
-
-    def record(self, actions, record):
-        record.update(deferred_release=self.deferred, settling=self.settling)
-        super().record(actions, record)
 
 
 @dataclass
@@ -224,22 +141,16 @@ class ACGTool:
     def run(self, args, env, planner, env_id, tracker, example, build_input, limit):
         from script.MACG.eval_common.eval_hooks import finalize_episode_metrics, sample_progress
 
-        policy_cls = BowlPolicy if self.task == "stack_bowls" else PairedPolicy
-        policy = policy_cls(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
-                            1. / env.unwrapped.control_freq, limit, dynamic=True,
-                            task_spec=task_spec(self.task, self.condition))
+        policy = PairedPolicy(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
+                              1. / env.unwrapped.control_freq, limit, dynamic=True,
+                              task_spec=task_spec(self.task, self.condition))
         started = monotonic()
         steps = decisions = waypoints = 0
         end = None
         while not end:
             folder = self.output / f"decision_{decisions:04d}"
             folder.mkdir()
-            try:
-                selected = policy.decide(self.client, self.checkpoint, folder, example, None, steps, decisions)
-            except RepeatedHold:
-                # Same observation, all retry attempts exhausted. Keep the failure in the denominator.
-                end = "repeated_hold"
-                break
+            selected = policy.decide(self.client, self.checkpoint, folder, example, None, steps, decisions)
             issued = []
             for command in policy.control_ticks(selected):
                 command[:, 7] = command[:, 7].clip(-1, 1)
