@@ -9,17 +9,31 @@ import yaml
 from .controller import CAMERAS, write_json
 from .reviewer import png
 from .robofactory.tool_policy import ToolPolicy
-from .robofactory.tool_schema import INSTRUCTIONS
+from .robofactory import tool_schema
 from .tasks import TASKS
 
 NAMES = ("panda-0", "panda-1")
 CONFIG = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory/script/MACG"
-TOOL_INSTRUCTIONS = INSTRUCTIONS.replace(
-    "head_camera_agentN belongs to panda-N.",
-    "global_image is shared. image_agentN is the wrist camera on panda-N."
-).replace(
-    "Each step is one control tick", "Each step is one interpolated waypoint (one or more control ticks)"
-).replace("per tick", "per waypoint").replace(" ticks, close", " waypoints, close")
+NATIVE_STRATEGY = "acg_phase_review"
+
+
+def _acg_instructions(text):
+    return text.replace(
+        "head_camera_agentN belongs to panda-N.",
+        "global_image is shared. image_agentN is the wrist camera on panda-N."
+    ).replace(
+        "Each step is one control tick", "Each step is one interpolated waypoint (one or more control ticks)"
+    ).replace("per tick", "per waypoint").replace(" ticks, close", " waypoints, close")
+
+
+TOOL_INSTRUCTIONS = _acg_instructions(tool_schema.INSTRUCTIONS)
+PHASE_INSTRUCTIONS = _acg_instructions("\n\n".join((
+    tool_schema.CONTROL,
+    "Only TOOL_REVIEW is requested. Both arms already have current instructions and R1 proposals. "
+    "Check the current images and measurements against the last execution. A new review means the "
+    "episode is still unsolved. The assigned instructions are not proof that previous actions succeeded.",
+    tool_schema.REVIEW,
+)))
 
 
 def task_spec(task, condition):
@@ -128,6 +142,24 @@ class PairedPolicy(ToolPolicy):
                 yield np.stack([p[min(tick, len(p)-1)] for p in paths])
 
 
+class PhasePolicy(PairedPolicy):
+    """Use the evaluator's actual prompt for both arms and skip the GPT ACT turn."""
+    strategy = NATIVE_STRATEGY
+
+    def assign(self, phase, prompt):
+        parts = [part.strip() for part in prompt.split("|")]
+        if len(parts) != len(self.names) or not all(parts):
+            raise ValueError("Expected one ACG instruction per arm")
+        self.phase = int(phase)
+        self.assigned = dict(zip(self.names, parts))
+
+    def _route(self, cap):
+        self.route = "call_r1"
+        self.arm_routes["r1"] += len(self.names)
+        write_json(self.folder / "phase.json", dict(phase=self.phase, instructions=self.assigned))
+        return self.assigned, None, None
+
+
 @dataclass
 class ACGTool:
     task: str
@@ -136,20 +168,28 @@ class ACGTool:
     client: object
     checkpoint: str
     output: Path
+    scheduler: str = "gpt"
     stage = "tool_call"
 
-    def run(self, args, env, planner, env_id, tracker, example, build_input, limit):
+    def run(self, args, env, planner, env_id, tracker, example, build_input, limit,
+            *, phase=None, phases=None, update_phase=None, build_prompt=None):
         from script.MACG.eval_common.eval_hooks import finalize_episode_metrics, sample_progress
 
-        policy = PairedPolicy(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
-                              1. / env.unwrapped.control_freq, limit, dynamic=True,
-                              task_spec=task_spec(self.task, self.condition))
+        native = self.scheduler == "acg"
+        if native and (phase is None or not phases or update_phase is None or build_prompt is None):
+            raise ValueError("Missing ACG evaluator phase callbacks")
+        policy_cls = PhasePolicy if native else PairedPolicy
+        policy = policy_cls(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
+                            1. / env.unwrapped.control_freq, limit, dynamic=True,
+                            task_spec=task_spec(self.task, self.condition))
         started = monotonic()
         steps = decisions = waypoints = 0
         end = None
         while not end:
             folder = self.output / f"decision_{decisions:04d}"
             folder.mkdir()
+            if native:
+                policy.assign(phase, build_prompt(phase, phases))
             selected = policy.decide(self.client, self.checkpoint, folder, example, None, steps, decisions)
             issued = []
             for command in policy.control_ticks(selected):
@@ -176,14 +216,18 @@ class ACGTool:
             policy.record(issued, record)
             write_json(folder / "execution.json", record)
             decisions += 1
+            previous_count = waypoints
             waypoints += policy.points_started
             if not end:
-                example = build_input(obs, *issued[-1], "")
+                # Match the existing ACG evaluator cadence even for short GPT prefixes.
+                if native and waypoints // 50 > previous_count // 50:
+                    phase = update_phase(obs, info, waypoints // 50)
+                example = build_input(obs, *issued[-1], build_prompt(phase, phases) if native else "")
         metrics = finalize_episode_metrics(
             tracker, task_success=end == "success", seed=args.seed[0] if isinstance(args.seed, list) else args.seed,
             env_id=env_id, status=args.status, phase_config=args.phase_config, policy_steps=decisions)
         metrics.update(policy.metrics(decisions, end))
-        metrics.update(stage=self.stage, end_reason=end, sim_steps=steps, max_sim_steps=limit,
+        metrics.update(stage=self.stage, scheduler=self.scheduler, end_reason=end, sim_steps=steps, max_sim_steps=limit,
                        policy_waypoints=waypoints, gpt_calls=policy.calls, r1_arm_proposals=metrics["r1_predictions"],
                        r1_predictions=policy.tool_calls, elapsed_s=monotonic()-started)
         return metrics

@@ -42,6 +42,8 @@ async def run_batch(episodes, settings, workers, port=20011, gpus=None):
                 "--max-sim-steps", str(settings["max_sim_steps"]), "--reviewer", settings["reviewer"],
                 "--output", str(attempt / "episode"),
             ]
+            if stage == "tool_call":
+                command.extend(["--scheduler", settings.get("scheduler", "gpt")])
             gpu = available.pop(0)
             env = dict(os.environ, ROBOFACTORY_TMP_DIR=str(attempt / "tmp"))
             if gpu:
@@ -121,12 +123,16 @@ def main():
     parser.add_argument("--episodes", type=int, default=20, help="Episodes per task and condition")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--stage", choices=["generate", "tool_call"], default="generate")
+    parser.add_argument("--scheduler", choices=["gpt", "acg"], default="gpt",
+                        help="Source of current R1 instructions in tool_call")
     parser.add_argument("--port", type=int, default=20011)
     parser.add_argument("--gpus", nargs="+", help="One visible CUDA UUID per worker")
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--reviewer", choices=["codex", "api"], default="codex")
     parser.add_argument("--report-only", action="store_true")
     args = parser.parse_args()
+    if args.scheduler == "acg" and args.stage != "tool_call":
+        parser.error("--scheduler acg requires --stage tool_call")
     root = args.output.resolve()
     manifest = root / "batch.json"
     if args.report_only:
@@ -152,9 +158,12 @@ def main():
                         max_sim_steps=args.max_sim_steps, reviewer=args.reviewer, model=MODEL, effort=EFFORT)
         if args.stage == "tool_call":
             from .rollout import R1Client
+            from .acg_tool import NATIVE_STRATEGY
             from .robofactory.tool_schema import STRATEGY
             settings.update(stage=args.stage, tool_strategy=STRATEGY,
                             checkpoint=R1Client(f"http://127.0.0.1:{args.port}").health_check()["checkpoint"])
+            if args.scheduler == "acg":
+                settings.update(scheduler="acg", tool_strategy=NATIVE_STRATEGY)
     seeds = range(settings["first_seed"], settings["first_seed"] + settings["episodes"])
     groups = [(task, condition, root / task / condition) for task, condition in settings["cases"]]
     if not args.report_only:

@@ -14,6 +14,7 @@ from .r1_tool import predict_robot_action
 
 
 class ToolPolicy(Hybrid):
+    strategy = tool_schema.STRATEGY
     predict = staticmethod(predict_robot_action)
 
     def __init__(self, *args, **kwargs):
@@ -46,21 +47,15 @@ class ToolPolicy(Hybrid):
                     self.review_retries += 1
                 prompt = f"{label} validation failed: {exc}. Nothing executed. Correct the same response."
 
-    def decide(self, session, args, folder, obs, state, steps, index):
-        self.observe(folder, obs, steps, index)
-        self.state["current_bases"] = {k: pose(a.base) for k, a in zip(self.names, self.arms)}
-        cap = min(50, self.limit - steps)
+    def _route(self, cap):
         req = dict(self.state, operation="ACT", request_id=uuid.uuid4().hex,
-                   strategy=tool_schema.STRATEGY, choices=self.options, max_points=cap)
-        write_json(folder / "request.json", req)
+                   strategy=self.strategy, choices=self.options, max_points=cap)
+        write_json(self.folder / "request.json", req)
         act, (skills, points) = self._request(
             req, tool_schema.act_schema(req), lambda raw: tool_schema.parse_act(req, raw))
-        write_json(folder / "act.json", act)
+        write_json(self.folder / "act.json", act)
         self.route = act["decision"]["action_type"]
         self.arm_routes.update(arm["route"] for arm in act["routing"].values())
-        self.prompts = skills
-        self.points_started = 0
-        self.corrections = {}
         if self.recovering:
             self.recovery_outcomes[act["previous_outcome"]] += 1
         self.recovering = False
@@ -68,6 +63,16 @@ class ToolPolicy(Hybrid):
             previous = self.previous["action_type"]
             self.outcomes[previous + ":" + act["previous_outcome"]] += 1
             self.recovering = bool(previous == "direct" and act["previous_outcome"] == "failed" and skills)
+        return skills, points, act["routing"]
+
+    def decide(self, session, args, folder, obs, state, steps, index):
+        self.observe(folder, obs, steps, index)
+        self.state["current_bases"] = {k: pose(a.base) for k, a in zip(self.names, self.arms)}
+        cap = min(50, self.limit - steps)
+        skills, points, routing = self._route(cap)
+        self.prompts = skills
+        self.points_started = 0
+        self.corrections = {}
         if points is not None:
             self.requested = len(points)
             self.modes = dict.fromkeys(self.names, "direct")
@@ -88,7 +93,9 @@ class ToolPolicy(Hybrid):
         write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills)))
         request = dict(self.state, operation="TOOL_REVIEW", stage="plan_correct",
                        release_policy="adaptive", request_id=uuid.uuid4().hex,
-                       routing=act["routing"], instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
+                       instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
+        if routing is not None:
+            request["routing"] = routing
         write_json(folder / "review_request.json", request)
         reply, (selected, self.corrections) = self._request(
             request, tool_schema.review_schema(request),
@@ -124,7 +131,7 @@ class ToolPolicy(Hybrid):
         recovery = self.recovery_outcomes.copy()
         if self.recovering:
             recovery["episode_" + end] += 1
-        return dict(tool_strategy=tool_schema.STRATEGY, arm_routes=dict(self.arm_routes),
+        return dict(tool_strategy=self.strategy, arm_routes=dict(self.arm_routes),
                     calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total,
                     gpt_reviews=self.tool_calls + self.review_retries, changed_decisions=self.changed,
                     direct_decisions=decisions - self.tool_calls, tool_calls=self.tool_calls,

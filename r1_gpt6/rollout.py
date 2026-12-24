@@ -59,12 +59,16 @@ def main():
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--prefix", type=int, choices=range(1, 6), default=5, help="Fixed length for the pure R1 prefix stage")
     parser.add_argument("--output", type=Path, required=True, help="New directory for this episode")
+    parser.add_argument("--scheduler", choices=["gpt", "acg"], default="gpt",
+                        help="Source of current R1 instructions in tool_call")
     parser.add_argument("--port", type=int, default=20011)
     parser.add_argument("--reviewer", choices=["codex", "api"], default="codex",
                         help="GPT stages only: ChatGPT login (default) or OpenAI Responses API via OPENAI_API_KEY")
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
     args = parser.parse_args()
+    if args.scheduler == "acg" and args.stage != "tool_call":
+        parser.error("--scheduler acg requires --stage tool_call")
     tool = args.stage == "tool_call"
     if tool and (args.reviewer != "codex" or args.max_waypoints is not None):
         parser.error("tool_call uses Codex and --max-sim-steps only")
@@ -106,6 +110,7 @@ def main():
             out / "run.json",
             dict(
                 stage=args.stage,
+                scheduler=args.scheduler if tool else None,
                 release_policy=args.release_policy,
                 task=args.task,
                 seed=args.seed,
@@ -136,17 +141,18 @@ def main():
                 )
             timeout = GENERATION_TIMEOUT if generates else 300
             if tool:
-                from .acg_tool import ACGTool, TOOL_INSTRUCTIONS
+                from .acg_tool import ACGTool, PHASE_INSTRUCTIONS, TOOL_INSTRUCTIONS
                 from .robofactory.rollout import Meter
                 reviewer_workspace = TemporaryDirectory(prefix="acg-tool-")
-                reviewer = CodexReviewer(reviewer_workspace.name, 600, factory=Meter, instructions=TOOL_INSTRUCTIONS)
+                instructions = PHASE_INSTRUCTIONS if args.scheduler == "acg" else TOOL_INSTRUCTIONS
+                reviewer = CodexReviewer(reviewer_workspace.name, 600, factory=Meter, instructions=instructions)
             elif args.reviewer == "api":
                 reviewer = ApiReviewer(timeout=timeout, instructions=instructions)
             else:
                 reviewer_workspace = TemporaryDirectory(prefix="r1-review-")
                 reviewer = CodexReviewer(reviewer_workspace.name, timeout=timeout, instructions=instructions)
         if tool:
-            hybrid = ACGTool(args.task, args.condition, reviewer, client, health["checkpoint"], out)
+            hybrid = ACGTool(args.task, args.condition, reviewer, client, health["checkpoint"], out, scheduler=args.scheduler)
         else:
             coordinator = GenerationController if generates else Coordinator
             hybrid = coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,

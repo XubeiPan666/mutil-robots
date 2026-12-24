@@ -156,3 +156,58 @@ def test_repeated_holds_use_normal_episode_budget(monkeypatch, tmp_path):
     assert len(requests) == metrics["gpt_calls"] == metrics["sim_steps"] == 3
     assert metrics["end_reason"] == "max_sim_steps" and not metrics["task_success"]
     assert all("replan" not in req for req in requests)
+
+
+def test_native_phase_uses_executed_waypoints_and_only_asks_for_review(monkeypatch, tmp_path):
+    agent = NS(robot=NS(get_qpos=lambda: np.zeros(9)))
+    planner = NS(planner=[None, None], env_agent=[agent, agent])
+    arm = NS(q=np.zeros(9), measured=np.eye(4), base=np.eye(4), preview=lambda path: path.tolist())
+    monkeypatch.setattr(hybrid, "RobotArm", lambda *_: arm)
+    monkeypatch.setitem(sys.modules, "script.MACG.eval_common.eval_hooks",
+                        NS(sample_progress=lambda *_: None, finalize_episode_metrics=lambda _, **kw: kw))
+    monkeypatch.setitem(sys.modules, "r1_gpt6.execution", NS(waypoint_commands=lambda p, q, t: [t, t]))
+    obs = dict.fromkeys(CAMERAS, np.zeros((4, 4, 3), dtype=np.uint8))
+    for i in range(2):
+        obs[f"joint_position_agent{i}"] = np.zeros(7)
+        obs[f"gripper_position_agent{i}"] = 1
+    issued, prompts, transitions = [], [], []
+    phases = {1: "Pick up the blue cube. | Wait.", 2: "Place it. | Wait."}
+
+    def infer(data):
+        prompts.append(data["task"])
+        return dict(actions=np.ones((50, 16)))
+
+    def review(prompt, images, schema):
+        req = json.loads(prompt)
+        assert req["operation"] == "TOOL_REVIEW" and "routing" not in req
+        assert "oracle" not in prompt and "phase" not in req
+        assert " | ".join(req["instructions"].values()) == prompts[-1]
+        assert all(len(req["student_eef_trajectory"][k]) == 50 for k in NAMES)
+        assert len(images) == (3 if not issued else 6)
+        assessment = dict(task_progress=dict(verified_completed=[], currently_attempting="move", remaining=[]),
+                          current_subgoal="move", execution_status="progressing" if issued else "not_started",
+                          execution_evidence="ready", expected_next_intent="move", predicted_next_intent="move",
+                          intent_status="aligned", intent_evidence="approach")
+        return dict(request_id=req["request_id"], reason="aligned", steps=[20, 30, 1][req["step_id"]],
+                    assessment=assessment, arms={name: dict(mode="student") for name in NAMES})
+
+    def update(observation, info, chunks):
+        assert info["oracle"] and observation is obs
+        transitions.append((len(issued), chunks))
+        return 2
+
+    def step(action):
+        issued.append(action)
+        return obs, 0, False, False, dict(success=len(issued) == 102, oracle=True)
+
+    reviewer = NS(review_content=review, rpc=NS(total=12, limits=None))
+    tool = ACGTool("stack_cubes", "indomain", reviewer, NS(infer=infer), "29999", tmp_path, scheduler="acg")
+    metrics = tool.run(NS(seed=1000, status="", phase_config=""), NS(unwrapped=NS(control_freq=20), step=step),
+                       planner, "cube", None, obs, lambda *_: obs, 102, phase=1, phases=phases,
+                       update_phase=update, build_prompt=lambda phase, table: table[phase])
+    assert transitions == [(100, 1)]
+    assert prompts == [phases[1], phases[1], phases[2]]
+    assert metrics["gpt_calls"] == metrics["gpt_reviews"] == metrics["r1_predictions"] == 3
+    assert metrics["scheduler"] == "acg" and metrics["task_success"]
+    assert not list(tmp_path.glob("decision_*/act.json"))
+    assert json.loads((tmp_path / "decision_0002/phase.json").read_text())["phase"] == 2

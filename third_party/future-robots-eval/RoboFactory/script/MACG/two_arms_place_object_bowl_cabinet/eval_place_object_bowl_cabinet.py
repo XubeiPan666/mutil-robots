@@ -525,7 +525,8 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     init_qpos_1 = raw_obs['agent']['panda-1']['qpos'].squeeze(0)[:-2].numpy()
     init_qpos_1 = np.append(init_qpos_1, planner.gripper_state[1])
 
-    if hybrid is not None and hybrid.stage in ("plan_correct", "plan_only", "tool_call"):
+    if hybrid is not None and (hybrid.stage in ("plan_correct", "plan_only") or
+                               (hybrid.stage == "tool_call" and hybrid.scheduler == "gpt")):
         # The benchmark tracker above is for scoring only. Even the first prompt comes from GPT.
         from r1_gpt6.execution import run_episode
 

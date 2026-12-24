@@ -4,11 +4,11 @@ from . import adaptive, generate
 
 STRATEGY = "skill_first"
 
-INSTRUCTIONS = """Control all arms jointly from the task, measurements, execution history
+CONTROL = """Control all arms jointly from the task, measurements, execution history
 and RGB. Previous images precede the last execution. head_camera_agentN belongs to panda-N.
-Plan roles yourself. Never use shell or external tools. Respond only to the current operation.
+Never use shell or external tools. Respond only to the current operation."""
 
-ACT: Start with visual_evidence from CURRENT views. Locate objects relative to grippers
+ACT = """ACT: Plan roles yourself. Start with visual_evidence from CURRENT views. Locate objects relative to grippers
 and destinations, noting occlusions and uncertainty. A new ACT means the episode is
 still unsolved. Check previous_outcome against actual measurements and images, never
 assume the last intended motion succeeded. Give a concise reason for the joint plan.
@@ -24,9 +24,9 @@ If ANY arm routes to r1, choose call_r1. One batch is requested, nothing moves y
 Otherwise choose direct and generate synchronized points for ALL arms now.
 For each of 1..max_points rows concatenate [x,y,z,qw,qx,qy,qz,gripper] in arm_order,
 world TCP metres, unit wxyz, -1 closed to +1 open. Hold idle poses and keep gripper
-commands. Each point uses bounded tracking and can consume multiple control ticks.
+commands. Each point uses bounded tracking and can consume multiple control ticks."""
 
-TOOL_REVIEW: same observation. Review all 50 points for every requested arm together.
+REVIEW = """TOOL_REVIEW: Review all 50 points for every requested arm together.
 Judge progress toward the subgoal, not whether a single chunk finishes the skill.
 For example an open gripper approaching the grasp site is not a miss just because
 closure is not yet in the preview. Prefer student for aligned progress. For a real
@@ -37,6 +37,8 @@ holds for idle arms. Those arms do not need failure evidence. Assess intent and
 takeover evidence only for requested proposals. All arms share one control clock.
 The following rules apply only to TOOL_REVIEW:
 """ + GATE_INSTRUCTION + adaptive.ACTION_RULES
+
+INSTRUCTIONS = "\n\n".join((CONTROL, ACT, REVIEW))
 
 
 def _object(**fields):

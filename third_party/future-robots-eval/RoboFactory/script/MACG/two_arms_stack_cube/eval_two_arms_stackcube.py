@@ -601,8 +601,16 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
     unified_example = get_unified_model_input(raw_obs, init_qpos_0, init_qpos_1, initial_prompt)
     if hybrid is not None and hybrid.stage == "tool_call":
         from r1_gpt6.execution import run_episode
-        return run_episode(args, env, planner, env_id, progress_tracker, hybrid, None, None,
-                           unified_example, None, None, get_unified_model_input, None,
+
+        def update_phase(observation, info, chunks):
+            if phase_detector is None:
+                return get_phase_for_step(chunks, phase_schedule)
+            qpos = [observation["agent"][name]["qpos"].squeeze(0).numpy()
+                    for name in ("panda-0", "panda-1")]
+            return phase_detector.update(*qpos, grasp_info=info)
+
+        return run_episode(args, env, planner, env_id, progress_tracker, hybrid, initial_phase, phase_instructions_dict,
+                           unified_example, update_phase, None, get_unified_model_input, build_prompt_for_phase,
                            waypoint_budget, max_sim_steps)
 
     start_time = time.time()

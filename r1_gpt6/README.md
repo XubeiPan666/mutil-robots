@@ -186,3 +186,15 @@ An aligned approach may continue across multiple 50-point predictions. GPT choos
 how many points to execute each round. Neither benchmark interrupts repeated holds.
 The arm_routes metric counts arm decisions, while tool_calls counts batches.
 Use a fresh output directory when switching strategies.
+
+### ACG-Bench native phase scheduler with GPT review
+
+Add `--scheduler acg` to `--stage tool_call` in generate_batch or rollout to use the
+benchmark phase detector. The default `--scheduler gpt` keeps the skill-first ACT turn.
+Native scheduling uses the evaluator's initial phase and checks transitions when the
+cumulative executed waypoint count crosses a multiple of 50. The detector may use
+simulator grasp flags. Only current arm instructions go to R1 and the review, without
+the detector state, object coordinates or a future phase list. The current phase is
+logged separately in phase.json. Each round uses one paired R1 prediction and one
+GPT review (plus any retries), with the same adaptive per-arm modes and 1–50 shared
+waypoints. Use a separate output directory for this comparison.

@@ -30,7 +30,8 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
     end_reason = None
     try:
         if hybrid.stage == "tool_call":
-            return hybrid.run(args, env, planner, env_id, tracker, example, build_input, max_sim_steps)
+            return hybrid.run(args, env, planner, env_id, tracker, example, build_input, max_sim_steps,
+                              phase=phase, phases=phases, update_phase=update_phase, build_prompt=build_prompt)
         while end_reason is None:
             if hybrid.stage in PLANNING_STAGES:
                 example["task"] = hybrid.plan_instructions(planner, example, steps, max_sim_steps)
