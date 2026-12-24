@@ -119,3 +119,12 @@ available chunk length, capped by the remaining waypoint budget. It returns
 `correct_steps=0` for student or a positive prefix length for edit/eef.
 The unedited suffix follows the original R1 targets. Environment termination
 and the simulation-step budget can end execution before the chunk is complete.
+
+In `correct` with `matched50`, the controller scales translations longer than
+5 cm to 5 cm along the requested direction, independently for each corrected
+arm. For `edit` this limits the offset from the R1 path. For `eef` it limits
+the displacement from the measured end-effector position. Rotation (0.35 rad)
+and all other checks still apply. The original reply stays in `review.json`.
+When scaling occurs, `translation_clamps.json` records the requested and
+limited values even if a later check rejects the command. It does not
+indicate that the robot executed the command.

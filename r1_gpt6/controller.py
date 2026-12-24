@@ -1,6 +1,7 @@
 """Review a pair of R1 proposals at the same simulation instant."""
 
 import json
+import math
 import uuid
 
 import numpy as np
@@ -13,13 +14,38 @@ from .upstream.validation import validate_response
 
 ARMS = ("left", "right")
 CAMERAS = ("global_image", "image_agent0", "image_agent1")
+MAX_TRANSLATION_M = 0.05
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2), encoding="utf8")
 
 
-def apply_decision(req, decision, candidate, arms):
+def _limit_translation(local, current_eef):
+    """Scale an arm-local command without modifying the raw review."""
+    if local["mode"] == "edit":
+        section, key = "edit", "delta_position"
+        origin = np.zeros(3)
+    else:
+        section, key = "target", "position"
+        origin = np.asarray(current_eef["position"], dtype=float)
+    value = np.asarray(local[section][key], dtype=float)
+    if value.shape != (3,) or origin.shape != (3,) or not np.isfinite([value, origin]).all():
+        raise ValueError("Finite 3D translation required")
+    delta = value - origin
+    distance = math.hypot(*delta)
+    if not math.isfinite(distance):
+        raise ValueError("Non-finite translation distance")
+    if distance <= MAX_TRANSLATION_M:
+        return None
+    scale = MAX_TRANSLATION_M / distance
+    limited = (origin + delta * scale).tolist()
+    local[section] = {**local[section], key: limited}
+    return dict(mode=local["mode"], requested_distance_m=distance, limited_distance_m=MAX_TRANSLATION_M,
+                scale=scale, field=key, requested=value.tolist(), limited=limited)
+
+
+def apply_decision(req, decision, candidate, arms, *, translation_clamps=None):
     """Validate the full review and prepare Cartesian goals for online execution."""
     mode, stage = decision["mode"], req["stage"]
     n = decision["steps"]
@@ -58,6 +84,10 @@ def apply_decision(req, decision, candidate, arms):
         }
         path = req["student_eef_trajectory"][name]
         local["steps"] = corrected if behavior == "correct" else n
+        if matched and stage == "correct" and local["mode"] in ("edit", "eef"):
+            clamp = _limit_translation(local, req["current_eef"][name])
+            if clamp is not None and translation_clamps is not None:
+                translation_clamps[name] = clamp
         validate_response(
             local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path},
             cap=cap if matched else None,
@@ -157,7 +187,14 @@ class Coordinator:
         payload.update({"current_" + k: v for k, v in images.items()})
         decision = self.reviewer.review(request, payload)
         write_json(folder / "review.json", decision)
-        selected, self.next_phase, self.corrections = apply_decision(request, decision, candidate, arms)
+        clamps = {}
+        try:
+            selected, self.next_phase, self.corrections = apply_decision(
+                request, decision, candidate, arms, translation_clamps=clamps
+            )
+        finally:
+            if clamps:
+                write_json(folder / "translation_clamps.json", clamps)
         self.selected = selected
         if not self.corrections:
             np.save(folder / "selected.npy", selected)

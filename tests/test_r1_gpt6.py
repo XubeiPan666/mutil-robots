@@ -273,6 +273,88 @@ def test_matched50_releases_chunk_and_only_changes_prefix(tmp_path, mode, budget
     np.testing.assert_array_equal(selected[suffix:], proposal[suffix:budget])
 
 
+@pytest.mark.parametrize("mode", ["edit", "eef"])
+@pytest.mark.parametrize("distance", [0.02, 0.05, 0.10])
+def test_matched50_limits_translation_along_requested_direction(tmp_path, mode, distance):
+    origin = np.array([0.4, -0.2, 0.3])
+    direction = np.array([0.6, 0, -0.8])
+    delta = distance * direction
+    arm = FakeArm()
+    arm.measured[:3, 3] = origin
+
+    class MatchedReview:
+        def review(self, request, images):
+            self.reply = answer(request)
+            self.reply.update(mode=mode, steps=50, correct_steps=2)
+            self.reply["arm_behavior"]["right"] = "follow"
+            self.reply["edit"]["left"].update(delta_position=delta.tolist(), gripper="closed")
+            self.reply["target"]["left"]["position"] = (origin + delta).tolist()
+            self.original = deepcopy(self.reply)
+            return self.reply
+
+    reviewer = MatchedReview()
+    coordinator = Coordinator("correct", reviewer, tmp_path, 5, "sync", 1000,
+                              arm_factory=lambda *_: arm, release_policy="matched50")
+    planner = SimpleNamespace(planner=[None, None], env_agent=[None, None])
+    proposal = candidate()
+    selected = coordinator.select(planner, scene(), proposal, 1, {1: {}})
+    for i in range(2):
+        coordinator.resolve_waypoint(i, [np.zeros(7), np.zeros(7)])
+        base = proposal[i, :3] if mode == "edit" else origin
+        fraction = (i + 1) / 2 if mode == "edit" else 1
+        np.testing.assert_allclose(selected[i, :3], base + fraction * min(distance, 0.05) * direction, atol=1e-12)
+        assert selected[i, 7] == -1
+    np.testing.assert_array_equal(selected[:, 8:], proposal[:, 8:])
+    np.testing.assert_array_equal(selected[2:], proposal[2:])
+    folder = tmp_path / "decision_0000"
+    assert reviewer.reply == reviewer.original == json.loads((folder / "review.json").read_text())
+    audit = folder / "translation_clamps.json"
+    if distance > 0.05:
+        info = json.loads(audit.read_text())
+        assert set(info) == {"left"}
+        assert info["left"]["scale"] == pytest.approx(0.05 / distance)
+        expected = 0.05 * direction if mode == "edit" else origin + 0.05 * direction
+        np.testing.assert_allclose(info["left"]["limited"], expected)
+    else:
+        assert not audit.exists()
+
+
+@pytest.mark.parametrize("mode", ["edit", "eef"])
+@pytest.mark.parametrize("case", ["rotation", "legacy"])
+def test_translation_scaling_preserves_other_checks(tmp_path, mode, case):
+    class InvalidReview:
+        def review(self, request, images):
+            reply = answer(request)
+            reply.update(mode=mode, steps=2, correct_steps=2)
+            reply["edit"]["left"]["delta_position"] = [0.1, 0, 0]
+            reply["target"]["left"]["position"] = [0.1, 0, 0]
+            if case == "rotation":
+                reply["edit"]["left"]["delta_rotation_vector"] = [0.36, 0, 0]
+                reply["target"]["left"]["quaternion_wxyz"] = [0, 1, 0, 0]
+            return reply
+
+    coordinator = Coordinator("correct", InvalidReview(), tmp_path, 5, "sync", 1000,
+                              arm_factory=FakeArm, release_policy=None if case == "legacy" else "matched50")
+    planner = SimpleNamespace(planner=[None, None], env_agent=[None, None])
+    with pytest.raises(ValueError, match="0.35 rad" if case == "rotation" else "5 cm"):
+        coordinator.select(planner, scene(), candidate(), 1, {1: {}}, remaining=2)
+    assert (tmp_path / "decision_0000" / "translation_clamps.json").exists() == (case == "rotation")
+
+
+@pytest.mark.parametrize("mode", ["edit", "eef"])
+@pytest.mark.parametrize("value", [[float("inf"), 0, 0], [[0.1, 0, 0]]])
+def test_matched50_rejects_invalid_translation(mode, value):
+    req = dict(stage="correct", release_policy="matched50", request_id="test", step_id=0,
+               current_phase=1, phases={1: {}}, prefix_cap=50, remaining_waypoints=50,
+               current_eef={"left": {"position": [0, 0, 0]}}, student_eef_trajectory={"left": []})
+    reply = answer(req)
+    reply.update(mode=mode, steps=50, correct_steps=2)
+    reply["edit"]["left"]["delta_position"] = value
+    reply["target"]["left"]["position"] = value
+    with pytest.raises(ValueError, match="Finite 3D"):
+        apply_decision(req, reply, candidate(), [FakeArm(), FakeArm()])
+
+
 def test_world_frame_bounded_step_tracks_from_measured_joints():
     base = SimpleNamespace(p=np.array([1.0, 0.5, 0]), q=np.array([0.0, 0, 0, 1]))
 
