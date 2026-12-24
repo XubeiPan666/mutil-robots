@@ -87,7 +87,13 @@ def task_spec(task, condition):
     elif task == "place_can_basket":
         goal = "Panda-1 lifts and holds the basket. Panda-0 places and releases the can inside it. "
         goal += "Pick up both concurrently." if sync else "Lift the basket before picking up the can."
-        technique = "Keep the basket steady and clear its rim before lowering the can."
+        technique = (
+            "Keep the lifted basket steady during insertion. Before moving across the rim, "
+            "raise the entire can and gripper high enough to clear it. Approach an open side "
+            "of the basket away from the handle and Panda-1's gripper. Use the wrist and global "
+            "views to check clearance. Lower the can only when aligned over a clear opening, "
+            "then release inside the basket."
+        )
     else:
         raise ValueError(task)
     return goal, technique, options

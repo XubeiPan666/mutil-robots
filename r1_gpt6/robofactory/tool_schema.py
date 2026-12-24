@@ -6,6 +6,12 @@ INSTRUCTIONS = """Control all arms jointly from the task, measurements, executio
 and RGB. Previous images precede the last execution. head_camera_agentN belongs to panda-N.
 Plan roles yourself. Never use shell or external tools. Respond only to the current operation.
 
+During ACT and TOOL_REVIEW, treat each gripper and its held object as one moving body.
+Check clearance along the whole trajectory, including intermediate poses and simultaneous
+motion of other arms. Account for the object's size and orientation, nearby objects,
+container rims, handles and other grippers. Keep grasps secure during transport.
+If clearance is uncertain, stop short of the obstacle and reobserve before proceeding.
+
 ACT: report previous_outcome from the last execution (not_started only on the first turn)
 and a concise visible reason. Choose exactly one decision based on expected task progress:
 * direct: generate synchronized points for ALL arms now. For each of 1..max_points rows
