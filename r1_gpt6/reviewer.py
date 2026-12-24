@@ -32,8 +32,9 @@ Each waypoint can require several environment control steps. Compare previous_ i
 For student use follow/follow. For edit/eef label each arm follow, hold or
 correct. Hold freezes its measured joints and keeps its gripper command.
 For corrected arms use world-frame offsets (edit) or a nearby absolute TCP
-target (eef); max 0.05 m, 0.35 rad. Return valid JSON only. Use zero offsets,
-keep and a unit quaternion for unused fields. Select next_phase for the next
+position (eef); max 0.05 m, 0.35 rad. Return valid JSON only. Use zero offsets
+and keep for unused fields. Where the schema asks for a quaternion, use a
+unit quaternion. Select next_phase for the next
 proposal only; outside schedule mode it must equal current_phase. In observe
 mode report the decision you would make, without controlling execution.
 """
@@ -58,6 +59,17 @@ def decision_schema(request):
         cap = request["prefix_cap"]
         fields["steps"]["minimum"] = cap
         fields["correct_steps"] = {"type": "integer", "minimum": 0, "maximum": cap}
+        rotation_vector = fields["edit"]["properties"]["left"]["properties"]["delta_rotation_vector"]
+        orientation = {"anyOf": [
+            {"type": "string", "enum": ["keep"]},
+            {"type": "object", "additionalProperties": False, "required": ["delta_rotation_vector"],
+             "properties": {"delta_rotation_vector": rotation_vector}},
+        ]}
+        target = fields["target"]["properties"]["left"]
+        props = {k: v for k, v in target["properties"].items() if k != "quaternion_wxyz"}
+        props["orientation"] = orientation
+        arm_target = {**target, "properties": props, "required": list(props)}
+        fields["target"]["properties"] = {"left": arm_target, "right": arm_target}
     schema["required"] = list(fields)
     return schema
 
@@ -71,6 +83,14 @@ def review_prompt(request):
         return (f"All modes must release exactly {cap} waypoints. For student use correct_steps=0. "
                 f"For edit/eef choose correct_steps from 1 to {cap}. Apply changes only to that prefix; "
                 "the remaining waypoints follow the original R1 joint and gripper targets. "
+                "For eef use an absolute world position and choose target.orientation per arm. "
+                'Use "keep" to keep that arm\'s measured TCP orientation at the start of this chunk, '
+                'including for translation-only moves. Use "keep" for unused targets. '
+                'Only if rotation is needed, use {"delta_rotation_vector":[rx,ry,rz]} relative to that '
+                "measured orientation, applied once in world axes for the entire prefix. "
+                "Do not output absolute quaternions. For edit a zero delta_rotation_vector preserves "
+                "the R1 orientation at each waypoint. Rotation vectors are axis times angle in radians, "
+                "with total norm at most 0.35. "
                 "Consider how the trajectory rejoins the original targets.\n"
                 + json.dumps(visible, allow_nan=False))
     return (f"Choose steps this turn: student 1..{cap}, edit/eef 1..{min(5, cap)}.\n"

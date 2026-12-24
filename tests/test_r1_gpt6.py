@@ -71,6 +71,8 @@ class FakeArm:
 
 
 def answer(req):
+    orientation = (dict(orientation="keep") if req.get("release_policy") == "matched50"
+                   else dict(quaternion_wxyz=[1, 0, 0, 0]))
     return dict(
         request_id=req["request_id"],
         next_phase=req["current_phase"],
@@ -79,7 +81,7 @@ def answer(req):
         reason="The two proposed grasps conflict.",
         arm_behavior={"left": "correct", "right": "hold"},
         edit={k: dict(delta_position=[0.02, 0, 0], delta_rotation_vector=[0, 0, 0], gripper="keep") for k in ARMS},
-        target={k: dict(position=[0, 0.02, 0], quaternion_wxyz=[1, 0, 0, 0], gripper_closed=True) for k in ARMS},
+        target={k: dict(position=[0, 0.02, 0], gripper_closed=True, **orientation) for k in ARMS},
         assessment=dict(
             task_progress=dict(verified_completed=[], currently_attempting="pick cube", remaining=["stack"]),
             current_subgoal="Pick one cube.",
@@ -330,7 +332,7 @@ def test_translation_scaling_preserves_other_checks(tmp_path, mode, case):
             reply["target"]["left"]["position"] = [0.1, 0, 0]
             if case == "rotation":
                 reply["edit"]["left"]["delta_rotation_vector"] = [0.36, 0, 0]
-                reply["target"]["left"]["quaternion_wxyz"] = [0, 1, 0, 0]
+                reply["target"]["left"]["orientation"] = {"delta_rotation_vector": [0.36, 0, 0]}
             return reply
 
     coordinator = Coordinator("correct", InvalidReview(), tmp_path, 5, "sync", 1000,
@@ -353,6 +355,57 @@ def test_matched50_rejects_invalid_translation(mode, value):
     reply["target"]["left"]["position"] = value
     with pytest.raises(ValueError, match="Finite 3D"):
         apply_decision(req, reply, candidate(), [FakeArm(), FakeArm()])
+
+
+def test_matched50_eef_keeps_or_rotates_each_measured_orientation_once(tmp_path):
+    from r1_gpt6.reviewer import review_prompt
+
+    arms = [FakeArm(), FakeArm()]
+    arms[0].measured[:3, :3] = Rotation.from_euler("x", 179, degrees=True).as_matrix()
+    arms[1].measured[:3, :3] = Rotation.from_euler("y", 90, degrees=True).as_matrix()
+    delta = [0.0, 0.0, 0.35]
+
+    class RelativeReview:
+        def review(self, request, images):
+            schema = decision_schema(request)["properties"]["target"]["properties"]
+            for arm in ARMS:
+                assert set(schema[arm]["required"]) == {"position", "gripper_closed", "orientation"}
+                assert "quaternion_wxyz" not in schema[arm]["properties"]
+            assert "world axes" in review_prompt(request)
+            self.reply = answer(request)
+            self.reply.update(mode="eef", steps=50, correct_steps=3, arm_behavior=dict.fromkeys(ARMS, "correct"))
+            self.reply["target"]["right"]["orientation"] = {"delta_rotation_vector": delta}
+            return self.reply
+
+    reviewer = RelativeReview()
+    co = Coordinator("correct", reviewer, tmp_path, 5, "sync", 1000,
+                     arm_factory=lambda i, _: arms[i], release_policy="matched50")
+    planner = SimpleNamespace(planner=[0, 1], env_agent=[None, None])
+    co.select(planner, scene(), candidate(), 1, {1: {}})
+    for i, arm in enumerate(arms):
+        expected = arm.measured[:3, :3]
+        if i == 1:
+            expected = Rotation.from_rotvec(delta).as_matrix() @ expected
+        goals = co.corrections[i][1]
+        assert len(goals) == 3
+        for goal in goals:
+            q = np.asarray(goal["quaternion_wxyz"])
+            np.testing.assert_allclose(Rotation.from_quat(q[[1, 2, 3, 0]]).as_matrix(), expected, atol=1e-12)
+    assert reviewer.reply["target"]["left"]["orientation"] == "keep"
+    assert reviewer.reply["target"]["right"]["orientation"] == {"delta_rotation_vector": delta}
+
+
+@pytest.mark.parametrize("orientation", [
+    "absolute", None, {"delta_rotation_vector": [0.3, 0.3, 0]},
+    {"delta_rotation_vector": [0, 0, 2 * np.pi]}, {"delta_rotation_vector": [0, 0, float("nan")]},
+    {"delta_rotation_vector": [0, False, 0]}, {"delta_rotation_vector": [0, 0]},
+])
+def test_matched50_rejects_invalid_eef_orientation(orientation):
+    from r1_gpt6.controller import _resolve_eef_orientation
+
+    target = dict(position=[0, 0, 0], gripper_closed=True, orientation=orientation)
+    with pytest.raises(ValueError):
+        _resolve_eef_orientation(target, {"quaternion_wxyz": [1, 0, 0, 0]})
 
 
 def test_world_frame_bounded_step_tracks_from_measured_joints():
@@ -383,7 +436,8 @@ def test_world_frame_bounded_step_tracks_from_measured_joints():
     assert arm.bounded_step(goal, near_goal)[0] == -0.039
 
 
-def test_codex_multimodal_protocol(tmp_path):
+@pytest.mark.parametrize("matched", [False, True])
+def test_codex_multimodal_protocol(tmp_path, matched):
     class Rpc:
         def __init__(self, argv, cwd):
             self.events = iter(
@@ -402,6 +456,7 @@ def test_codex_multimodal_protocol(tmp_path):
             if method == "turn/start":
                 assert params["input"][-1]["url"].startswith("data:image/png;base64,")
                 assert params["outputSchema"] == decision_schema(req)
+                assert ("target.orientation" in params["input"][0]["text"]) == matched
                 return {"turn": {"id": "turn"}}
 
         def notify(self, *args):
@@ -414,16 +469,21 @@ def test_codex_multimodal_protocol(tmp_path):
             pass
 
     req = dict(stage="observe", request_id="id", prefix_cap=5, phases={1: "pick"}, current_phase=1)
+    if matched:
+        req.update(stage="correct", release_policy="matched50", prefix_cap=50)
     reviewer = CodexReviewer(tmp_path, factory=Rpc)
     assert reviewer.review(req, {"global_image": b"png"}) == {}
     reviewer.close()
 
 
-def test_api_multimodal_review_and_episode_context(monkeypatch):
+@pytest.mark.parametrize("matched", [False, True])
+def test_api_multimodal_review_and_episode_context(monkeypatch, matched):
     from requests import Response
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-only-credential")
     req = dict(stage="observe", request_id="r1", prefix_cap=5, phases={1: "pick"}, current_phase=1)
+    if matched:
+        req.update(stage="correct", release_policy="matched50", prefix_cap=50)
     reviewer = ApiReviewer()
     payloads = []
 
@@ -445,6 +505,9 @@ def test_api_multimodal_review_and_episode_context(monkeypatch):
     first, second = payloads
     assert first["model"] == MODEL and first["reasoning"]["effort"] == EFFORT
     assert first["text"]["format"]["schema"] == decision_schema(req)
+    assert ("target.orientation" in first["input"][0]["content"][0]["text"]) == matched
+    fields = first["text"]["format"]["schema"]["properties"]["target"]["properties"]["left"]["properties"]
+    assert ("quaternion_wxyz" in fields) == (not matched)
     assert first["input"][0]["content"][-2:] == [
         {"type": "input_text", "text": "wrist"}, {"type": "input_image", "image_url": "data:image/png;base64,cG5n"}
     ]

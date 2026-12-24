@@ -5,6 +5,7 @@ import math
 import uuid
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from .kinematics import RobotArm
 from .reviewer import png
@@ -43,6 +44,28 @@ def _limit_translation(local, current_eef):
     local[section] = {**local[section], key: limited}
     return dict(mode=local["mode"], requested_distance_m=distance, limited_distance_m=MAX_TRANSLATION_M,
                 scale=scale, field=key, requested=value.tolist(), limited=limited)
+
+
+def _resolve_eef_orientation(target, current_eef):
+    """Resolve once against the arm's measured pose, before executing the prefix."""
+    if set(target) != {"position", "gripper_closed", "orientation"}:
+        raise ValueError("Matched EEF target requires position, gripper_closed and orientation")
+    choice = target["orientation"]
+    q = current_eef["quaternion_wxyz"]
+    if isinstance(choice, dict) and set(choice) == {"delta_rotation_vector"}:
+        vector = choice["delta_rotation_vector"]
+        if (not isinstance(vector, list) or len(vector) != 3
+                or any(type(x) not in (int, float) or not math.isfinite(x) for x in vector)):
+            raise ValueError("Finite 3D rotation vector required")
+        # Check before conversion: a multiple of 2 pi would otherwise look like zero.
+        if math.hypot(*vector) > 0.35 + 1e-9:
+            raise ValueError("Recovery EEF target exceeds 0.35 rad")
+        current = Rotation.from_quat(np.asarray(q)[[1, 2, 3, 0]])
+        rotated = Rotation.from_rotvec(vector) * current
+        q = rotated.as_quat()[[3, 0, 1, 2]].tolist()
+    elif choice != "keep":
+        raise ValueError("Expected keep or a relative delta_rotation_vector")
+    return dict(position=target["position"], quaternion_wxyz=q, gripper_closed=target["gripper_closed"])
 
 
 def apply_decision(req, decision, candidate, arms, *, translation_clamps=None):
@@ -88,6 +111,8 @@ def apply_decision(req, decision, candidate, arms, *, translation_clamps=None):
             clamp = _limit_translation(local, req["current_eef"][name])
             if clamp is not None and translation_clamps is not None:
                 translation_clamps[name] = clamp
+            if local["mode"] == "eef":
+                local["target"] = _resolve_eef_orientation(local["target"], req["current_eef"][name])
         validate_response(
             local, {**req, "current_eef": req["current_eef"][name], "student_eef_trajectory": path},
             cap=cap if matched else None,

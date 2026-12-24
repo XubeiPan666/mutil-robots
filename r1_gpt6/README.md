@@ -128,3 +128,17 @@ and all other checks still apply. The original reply stays in `review.json`.
 When scaling occurs, `translation_clamps.json` records the requested and
 limited values even if a later check rejects the command. It does not
 indicate that the robot executed the command.
+
+For `correct` with `matched50`, each arm's `target` now has an absolute
+world `position`, a boolean `gripper_closed`, and an `orientation` choice.
+Use `"keep"` for translation alone or for an unused target. To turn the TCP
+by 0.1 rad about world Z, use `{"delta_rotation_vector": [0, 0, 0.1]}`.
+The controller applies this rotation once to the measured orientation at
+the start of the decision and reuses that goal for every corrected waypoint.
+The vector norm must be at most 0.35 rad. In `edit`, a zero rotation vector
+still follows the R1 orientation at each waypoint.
+
+Measurements and R1 previews still use WXYZ quaternions. Historical
+`matched50` replies use a different target schema. An absolute identity
+quaternion does not mean "keep". Use commit `2cafa39` for the original
+interpretation or explicitly choose an orientation for a controlled replay.
