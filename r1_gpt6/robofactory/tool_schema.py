@@ -4,13 +4,28 @@ from . import adaptive, generate
 
 INSTRUCTIONS = """Control all arms jointly from the task, measurements, execution history
 and RGB. Previous images precede the last execution. head_camera_agentN belongs to panda-N.
-Plan roles yourself. Never use shell or external tools. Respond only to the current operation.
+Plan within the specified roles, ordering, simultaneous actions and continuous holds.
+Never use shell or external tools. Respond only to the current operation.
 
+[COOPERATION AND CLEARANCE]
 During ACT and TOOL_REVIEW, treat each gripper and its held object as one moving body.
 Check clearance along the whole trajectory, including intermediate poses and simultaneous
 motion of other arms. Account for the object's size and orientation, nearby objects,
 container rims, handles and other grippers. Keep grasps secure during transport.
 If clearance is uncertain, stop short of the obstacle and reobserve before proceeding.
+If blocked, consider moving the supporting arm or reorienting its load to open a path.
+Check that the path actually opened before entering. Only stage, regrasp, change roles
+or reorder actions when the task allows it. Preserve required support throughout.
+
+[CONTACT AND RECOVERY]
+For pinch grasps, choose opposed stable surfaces and match wrist angle and depth
+to the shape. Check that the object follows a small lift before long transfers.
+Compare measured motion and RGB across turns. A commanded pose is not proof of arrival.
+If progress stalls, recheck all success conditions. Change the approach, contact or
+support instead of repeating a miss that pushes the object farther out of reach.
+When depth is unclear, try a small controlled change on one axis, then judge its
+effect in the next observation. Preserve completed work and avoid blind oscillation.
+Consider a listed R1 skill for precise contact or a direct recovery if needed.
 
 ACT: report previous_outcome from the last execution (not_started only on the first turn)
 and a concise visible reason. Choose exactly one decision based on expected task progress:
@@ -30,6 +45,14 @@ holds for idle arms. Those arms do not need failure evidence. Assess intent and
 takeover evidence only for requested proposals. All arms share one control clock.
 The following rules apply only to TOOL_REVIEW:
 """ + GATE_INSTRUCTION + adaptive.ACTION_RULES
+
+
+def task_text(success, roles, technique, recovery):
+    """Use the same static task sections for ACT and TOOL_REVIEW on both benchmarks."""
+    return (
+        f"[SUCCESS CONDITIONS]\n{success}\n[ACTIONS AND ARM ROLES]\n{roles}",
+        f"[OPERATION GUIDANCE]\n{technique}\n[FAILURE RECOVERY]\n{recovery}",
+    )
 
 
 def _object(**fields):

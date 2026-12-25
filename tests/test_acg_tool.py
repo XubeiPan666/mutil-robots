@@ -17,11 +17,22 @@ def test_all_conditions_have_stable_vocab_and_distinct_goals():
     for task, spec in TASKS.items():
         cases = [task_spec(task, c) for c in spec.conditions]
         assert len(set(goal for goal, _, _ in cases)) == len(cases)
-        for _, _, vocab in cases:
+        for goal, guidance, vocab in cases:
+            assert "[SUCCESS CONDITIONS]" in goal and "[ACTIONS AND ARM ROLES]" in goal
+            assert "[OPERATION GUIDANCE]" in guidance and "[FAILURE RECOVERY]" in guidance
             assert vocab == cases[0][2] and list(vocab) == list(NAMES) and all(vocab.values())
     assert "green cube on the marked target" in task_spec("stack_cubes", "syncreorder")[0]
     with pytest.raises(ValueError):
         task_spec("place_object_bowl_cabinet", "sync")
+
+
+def test_recovery_keeps_the_task_constraints():
+    goal, guidance, _ = task_spec("place_can_basket", "sync")
+    assert "concurrently" in goal and "Do not set it down" in guidance
+    for variant in ("sync", "indomain"):
+        goal, guidance, _ = task_spec("place_burger_fries", variant)
+        assert ("concurrently" in goal) == (variant == "sync")
+        assert "carton" in guidance and "burger first" in goal
 
 
 def test_direct_then_one_arm_review_on_last_tick(monkeypatch, tmp_path):
@@ -47,6 +58,7 @@ def test_direct_then_one_arm_review_on_last_tick(monkeypatch, tmp_path):
 
     def review(prompt, images, schema):
         req = json.loads(prompt)
+        assert (req["task"], req["skill_guidance"]) == task_spec("stack_cubes", "sync")[:2]
         assert "oracle" not in prompt and "seed" not in req and "condition" not in req
         calls.append(req["operation"])
         assert len(images) == (3 if not commands else 6)

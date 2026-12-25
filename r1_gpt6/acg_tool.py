@@ -10,7 +10,7 @@ from .controller import CAMERAS, write_json
 from .reviewer import png
 from .robofactory import generate
 from .robofactory.tool_policy import ToolPolicy
-from .robofactory.tool_schema import INSTRUCTIONS
+from .robofactory.tool_schema import INSTRUCTIONS, task_text
 from .tasks import TASKS
 
 NAMES = ("panda-0", "panda-1")
@@ -44,15 +44,26 @@ def task_spec(task, condition):
     if task in ("stack_cubes", "stack_bowls", "place_burger_fries"):
         items = {"stack_cubes": ("blue cube", "green cube"), "stack_bowls": ("left bowl", "right bowl"),
                  "place_burger_fries": ("burger", "fries")}[task]
-        goal = f"Panda-0 handles the {items[0]}, panda-1 the {items[1]}. "
-        goal += ("Pick both up concurrently before placing either. " if sync else
-                 f"Wait to pick up the {items[second]} until the {items[first]} is placed. ")
+        roles = f"Panda-0 handles the {items[0]}, panda-1 the {items[1]}. "
+        roles += ("Pick both up concurrently before placing either." if sync else
+                  f"Wait to pick up the {items[second]} until the {items[first]} is placed.")
+        technique = "Keep any held item secure while waiting. Clear the other gripper before descending."
         if task == "place_burger_fries":
-            goal += f"Place and release both on the central tray, {items[first]} first."
+            goal = (f"Place and release both on the central tray, {items[first]} first. "
+                    "Keep both centers within 5 cm in world X and 9 cm in Y of the tray center.")
+            technique += (
+                " Align the pads with opposing faces of the fries carton body below the protruding fries. "
+                "Check wrist orientation and depth, then confirm the carton follows a short lift."
+            )
+            recovery = (
+                "After a miss, lift clear and relocate the carton. Change wrist angle or pinch height. "
+                "If it slides away, approach from the far side when reachable to avoid pushing it "
+                "farther out of reach. Preserve the other grasp or placed item."
+            )
         else:
             base = "marked target" if task == "stack_cubes" else "central tray"
-            goal += f"Place the {items[first]} on the {base}, then stack the {items[second]} on it. Release both."
-        technique = "Keep any held item secure while waiting. Clear the other gripper before descending."
+            goal = f"Place the {items[first]} on the {base}, then stack the {items[second]} on it. Release both."
+            recovery = "Check the lower object's position first. Recenter it if shifted before retrying the stack."
         if task == "stack_bowls":
             goal += (f" Track identity by original side. Bottom = original {items[first]}, "
                      f"top = original {items[second]}. The bottom bowl center must be within "
@@ -70,23 +81,31 @@ def task_spec(task, condition):
                 "advances one bounded waypoint and returns for replanning. Do not assume release."
             )
     elif task == "push_cubes":
-        goal = "Panda-0 pushes the blue cube, panda-1 the green cube, both into the marked region. "
-        goal += (f"Push concurrently, with panda-{first} taking the lead." if sync else
-                 f"Panda-{first} pushes first, then panda-{second}.")
-        technique = "Approach from behind each cube and push low across the table without lifting."
+        goal = "Both cubes rest inside the marked region on the table."
+        roles = "Panda-0 pushes the blue cube, panda-1 the green cube. "
+        roles += (f"Push concurrently, with panda-{first} taking the lead." if sync else
+                  f"Panda-{first} pushes first, then panda-{second}.")
+        technique = "Approach from behind along the cube-to-goal line. Push low against the side without lifting."
+        recovery = ("If a cube drifts sideways or the fingers pass above it, back off. Reposition behind "
+                    "its observed center at a lower contact point and redirect without disturbing the other cube.")
     elif task in ("place_object_cabinet", "place_object_bowl_cabinet"):
         item = "bowl" if task == "place_object_bowl_cabinet" else "green box"
-        goal = f"Panda-1 pulls the drawer open and holds it. Panda-0 places the {item} inside and releases. "
-        goal += ("Pick up the item while grasping the handle." if sync else
-                 "Open the drawer before picking up the item.")
+        goal = f"Release the {item} inside the open drawer."
+        roles = f"Panda-1 pulls the drawer open and holds it. Panda-0 places the {item} inside. "
+        roles += ("Pick up the item while grasping the handle." if sync else
+                  "Open the drawer before picking up the item.")
         technique = "Maintain the handle grip and clear the drawer rim before lowering the item."
+        recovery = "If blocked, adjust the supporting wrist while keeping the drawer open. Recheck the opening."
     elif task == "place_cube_in_bowl":
-        goal = "Panda-1 puts the bowl on the central tray. Panda-0 puts the cube inside the placed bowl. "
-        goal += "Pick up both concurrently." if sync else "Place the bowl before picking up the cube."
+        goal = "The bowl rests on the central tray with the cube inside it."
+        roles = "Panda-1 places the bowl. Panda-0 puts the cube inside the placed bowl. "
+        roles += "Pick up both concurrently." if sync else "Place the bowl before picking up the cube."
         technique = "Wait for a clear path above the bowl before lowering and releasing the cube."
+        recovery = "If the rim blocks entry, withdraw the bowl arm and realign the cube over the observed opening."
     elif task == "place_can_basket":
-        goal = "Panda-1 lifts and holds the basket. Panda-0 places and releases the can inside it. "
-        goal += "Pick up both concurrently." if sync else "Lift the basket before picking up the can."
+        goal = "The can is released inside the lifted basket while panda-1 maintains its grasp."
+        roles = "Panda-1 lifts and holds the basket. Panda-0 places and releases the can inside it. "
+        roles += "Pick up both concurrently." if sync else "Lift the basket before picking up the can."
         technique = (
             "Keep the lifted basket steady during insertion. Before moving across the rim, "
             "raise the entire can and gripper high enough to clear it. Approach an open side "
@@ -94,9 +113,15 @@ def task_spec(task, condition):
             "views to check clearance. Lower the can only when aligned over a clear opening, "
             "then release inside the basket."
         )
+        recovery = (
+            "If the handle or supporting wrist blocks entry, withdraw the can clear of the rim. "
+            "Panda-1 can shift, raise or rotate the basket to expose an open side while keeping "
+            "its grasp. Do not set it down. Verify support and a gap wide enough for BOTH can "
+            "and gripper, then stabilize the basket and reapproach from the clear side."
+        )
     else:
         raise ValueError(task)
-    return goal, technique, options
+    return (*task_text(goal, roles, technique, recovery), options)
 
 
 class PairedPolicy(ToolPolicy):

@@ -9,6 +9,7 @@ import pytest
 
 from r1_gpt6.robofactory import adaptive, batch, hybrid, r1, report, serve_r1, tool_schema
 from r1_gpt6.robofactory.tasks import TASKS
+from r1_gpt6.robofactory.tool_guidance import task_guidance
 
 
 TCP = [0., 0., .2, 1., 0., 0., 0., -1.]
@@ -16,6 +17,12 @@ TCP = [0., 0., .2, 1., 0., 0., 0., -1.]
 
 @pytest.mark.parametrize("task", TASKS)
 def test_route(task):
+    goal, guidance = task_guidance(task)
+    assert TASKS[task][1] in goal and adaptive.SKILLS[task] in guidance
+    assert "[ACTIONS AND ARM ROLES]" in goal and "[FAILURE RECOVERY]" in guidance
+    if task == "TakePhoto":
+        assert "20 cm" in goal and "at the same time" in goal
+        assert "BOTH camera grippers OPEN" in guidance and "both sides" in guidance
     options = hybrid.choices(task)
     req = dict(choices=options, max_points=2, request_id="id", step_id=0)
     reply = dict(request_id="id", previous_outcome="not_started", reason="move",
@@ -133,6 +140,7 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
                             arms={"panda-0": dict(mode="generate", points=[dict(until_step=2, tcp=TCP)]),
                                   "panda-1": dict(mode="student")})
             req = json.loads(prompt)
+            assert (req["task"], req["skill_guidance"]) == task_guidance("PassShoe")
             op = req["operation"]
             seen.append(op)
             self.rid = req["request_id"]

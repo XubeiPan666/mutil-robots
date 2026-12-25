@@ -11,14 +11,17 @@ from ..kinematics import pose
 from . import adaptive, generate, tool_schema
 from .hybrid import Hybrid
 from .r1_tool import predict_robot_action
+from .tool_guidance import task_guidance
 
 
 class ToolPolicy(Hybrid):
     predict = staticmethod(predict_robot_action)
     parse_act = staticmethod(tool_schema.parse_act)
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, task, *args, task_spec=None, **kwargs):
+        super().__init__(task, *args, task_spec=task_spec, **kwargs)
+        if task_spec is None:  # ACG supplies its own condition-specific task text.
+            self.goal, self.technique = task_guidance(task)
         self.tool_calls = self.direct_points = self.direct_ticks = self.review_ticks = 0
         self.review_retries = 0
         self.r1_seconds = 0.
