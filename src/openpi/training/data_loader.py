@@ -187,6 +187,11 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
+    if isinstance(data_config, _config.PiperDataConfig):
+        from openpi.training.piper_dataset import PiperDataset
+
+        return PiperDataset(repo_id, action_horizon, split=data_config.split)
+
     if isinstance(data_config, _config.RoboFactoryDataConfig):
         from openpi.training.robofactory_dataset import AtomicArmDataset
 

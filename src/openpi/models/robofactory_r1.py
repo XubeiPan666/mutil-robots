@@ -37,19 +37,29 @@ class RoboFactoryR1Config(Pi05IntentARConfig):
 
 
 class RoboFactoryR1(Pi05IntentAR):
+    physical_dim = 8
+
     def compute_loss(self, rng, observation, actions, *, train=False):
         image_key, noise_key, time_key = jax.random.split(rng, 3)
         obs = model.preprocess_observation(image_key, observation, train=train, image_keys=VIEWS)
         if actions.shape != (obs.state.shape[0], self.action_horizon, self.action_dim):
             raise ValueError(f"Unexpected single-arm action shape {actions.shape}")
-        valid = jnp.arange(self.action_dim) < 8
-        target = actions * valid
+        valid = jnp.arange(self.action_dim) < self.physical_dim
+        target = jnp.where(valid, actions, 0)
+        if obs.action_mask is not None:
+            # A future masked target must not influence earlier tokens through attention.
+            target = jnp.where(obs.action_mask[..., None], target, 0)
         noise = jax.random.normal(noise_key, target.shape) * valid
         time = jax.random.beta(time_key, 1.5, 1, (target.shape[0],)) * 0.999 + 0.001
         t = time[:, None, None]
         _, cache, mask = self._condition(obs, None)
         velocity = self._velocity(obs, t * noise + (1 - t) * target, time, cache, mask)
-        return jnp.mean(jnp.square((velocity - noise + target)[..., :8]), axis=-1)
+        loss = jnp.mean(jnp.square((velocity - noise + target)[..., :self.physical_dim]), axis=-1)
+        if obs.action_mask is None:
+            return loss
+        # train.py takes the mean over B,H. Give each valid starting sample equal weight.
+        count = jnp.sum(obs.action_mask, axis=-1, keepdims=True)
+        return jnp.where(obs.action_mask, loss, 0) * (self.action_horizon / jnp.maximum(count, 1))
 
     def sample_actions(self, rng, observation, *, num_steps=10, noise=None):
         obs = model.preprocess_observation(None, observation, train=False, image_keys=VIEWS)
@@ -59,7 +69,7 @@ class RoboFactoryR1(Pi05IntentAR):
         if noise.shape != shape or (isinstance(num_steps, int) and num_steps < 1):
             raise ValueError("Invalid single-arm noise shape or flow integration length")
         _, cache, mask = self._condition(obs, None)
-        return self._sample_arm(obs, noise, cache, mask, num_steps)
+        return self._sample_arm(obs, noise, cache, mask, num_steps, physical_dim=self.physical_dim)
 
 
 @dataclasses.dataclass(frozen=True)

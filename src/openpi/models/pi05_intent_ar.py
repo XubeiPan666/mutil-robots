@@ -197,8 +197,8 @@ class Pi05IntentAR(Pi0):
             incoming = message if self.communicate else bos
         return jnp.mean(jnp.stack(losses, axis=1), axis=1)
 
-    def _sample_arm(self, obs, noise, cache, prefix_mask, num_steps):
-        valid = (jnp.arange(32) < 8).astype(noise.dtype)
+    def _sample_arm(self, obs, noise, cache, prefix_mask, num_steps, *, physical_dim=8):
+        valid = (jnp.arange(32) < physical_dim).astype(noise.dtype)
 
         def step(i, x):
             t = jnp.broadcast_to(1.0 - i / num_steps, (x.shape[0],))

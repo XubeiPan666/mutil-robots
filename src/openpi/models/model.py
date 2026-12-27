@@ -131,6 +131,8 @@ class Observation(Generic[ArrayT]):
 
     # Per-arm skill label for auxiliary loss (-1 = unlabeled).
     skill_labels: at.Int[ArrayT, "*b a"] | None = None
+    # Valid time steps in a single-arm action chunk (Piper atomic_v2).
+    action_mask: at.Bool[ArrayT, "*b ah"] | None = None
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
@@ -153,6 +155,7 @@ class Observation(Generic[ArrayT]):
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
             skill_labels=data.get("skill_labels"),
+            action_mask=data.get("action_mask"),
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
@@ -233,6 +236,7 @@ def preprocess_observation(
         token_ar_mask=observation.token_ar_mask,
         token_loss_mask=observation.token_loss_mask,
         skill_labels=observation.skill_labels,
+        action_mask=observation.action_mask,
     )
 
 

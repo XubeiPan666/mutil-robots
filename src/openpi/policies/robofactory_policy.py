@@ -30,5 +30,7 @@ class RouteAtomicSkill:
 
 @dataclasses.dataclass(frozen=True)
 class SingleArmOutputs:
+    physical_dim: int = 8
+
     def __call__(self, data):
-        return {**data, "actions": data["actions"][..., :8]}
+        return {**data, "actions": data["actions"][..., :self.physical_dim]}
