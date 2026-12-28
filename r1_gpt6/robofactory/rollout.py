@@ -37,8 +37,8 @@ def check_gpt_options(parser, args):
     if args.r1_port is not None:
         if args.wrist_camera:
             parser.error("The original hand camera is for pure GPT only")
-        if args.r1_controller not in HYBRIDS and (args.acg_wrist or args.max_sim_steps is not None):
-            parser.error("Use a GPT controller for ACG wrist views and custom time limits")
+        if args.r1_controller not in HYBRIDS and args.acg_wrist:
+            parser.error("Use a GPT controller for ACG wrist views")
 
 
 def episode_limit(env, task, requested):
@@ -235,7 +235,7 @@ def main():
         meta["max_sim_steps"] = args.max_sim_steps
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
-    if dynamic:
+    if dynamic or (args.r1_port is not None and not hybrid):
         # RoboFactory scene builders also use NumPy's process-global RNG.
         import random
         import torch

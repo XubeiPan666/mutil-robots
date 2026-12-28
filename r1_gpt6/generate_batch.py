@@ -1,4 +1,4 @@
-"""Run or report pure GPT or optional-R1 ACG-Bench episodes."""
+"""Run or report pure R1, pure GPT or optional-R1 ACG-Bench episodes."""
 
 import argparse
 import asyncio
@@ -17,8 +17,8 @@ from .tasks import TASKS
 def completed(seed_dir, stage="generate"):
     for metrics in sorted(seed_dir.glob("attempt-*/episode/metrics.json")):
         result = json.loads(metrics.read_text(encoding="utf8"))
-        matches = (result.get("stage") == "tool_call" if stage == "tool_call" else
-                   result.get("stage") != "tool_call" and result.get("r1_predictions") == 0)
+        matches = (result.get("stage") == stage if stage in ("baseline", "tool_call") else
+                   result.get("stage") in (None, "generate") and result.get("r1_predictions") == 0)
         if type(result.get("task_success")) is bool and matches:
             return result
     return None
@@ -39,9 +39,11 @@ async def run_batch(episodes, settings, workers, port=20011, gpus=None):
             command = [
                 sys.executable, "-u", "-m", "r1_gpt6.rollout", "--stage", stage, "--port", str(port),
                 "--task", task, "--condition", condition, "--seed", str(seed),
-                "--max-sim-steps", str(settings["max_sim_steps"]), "--reviewer", settings["reviewer"],
+                "--max-sim-steps", str(settings["max_sim_steps"]),
                 "--output", str(attempt / "episode"),
             ]
+            if stage != "baseline":
+                command.extend(["--reviewer", settings["reviewer"]])
             gpu = available.pop(0)
             env = dict(os.environ, ROBOFACTORY_TMP_DIR=str(attempt / "tmp"))
             if gpu:
@@ -120,7 +122,7 @@ def main():
     parser.add_argument("--first-seed", type=int, default=1000)
     parser.add_argument("--episodes", type=int, default=20, help="Episodes per task and condition")
     parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--stage", choices=["generate", "tool_call"], default="generate")
+    parser.add_argument("--stage", choices=["baseline", "generate", "tool_call"], default="generate")
     parser.add_argument("--port", type=int, default=20011)
     parser.add_argument("--gpus", nargs="+", help="One visible CUDA UUID per worker")
     parser.add_argument("--max-sim-steps", type=int, default=4000)
@@ -150,7 +152,9 @@ def main():
             parser.error("no supported task and condition combinations selected")
         settings = dict(cases=cases, first_seed=args.first_seed, episodes=args.episodes,
                         max_sim_steps=args.max_sim_steps, reviewer=args.reviewer, model=MODEL, effort=EFFORT)
-        if args.stage == "tool_call":
+        if args.stage == "baseline":
+            settings.update(model=None, effort=None, reviewer=None)
+        if args.stage in ("baseline", "tool_call"):
             from .rollout import R1Client
             settings.update(stage=args.stage, checkpoint=R1Client(f"http://127.0.0.1:{args.port}").health_check()["checkpoint"])
     seeds = range(settings["first_seed"], settings["first_seed"] + settings["episodes"])

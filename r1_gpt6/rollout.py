@@ -163,6 +163,8 @@ def main():
             timeout_s=float("inf"),
         )
         metrics = evaluator.main(config, hybrid=hybrid, waypoint_budget=args.max_waypoints, max_sim_steps=args.max_sim_steps)
+        if args.stage == "baseline":
+            metrics.update(stage="baseline", gpt_calls=0, instruction_source="benchmark_rules")
         metrics_pending = out / "metrics.json.tmp"
         write_json(metrics_pending, metrics)
         metrics_pending.replace(out / "metrics.json")

@@ -165,6 +165,7 @@ class Coordinator:
         if candidate.shape != (50, 16) or not np.isfinite(candidate).all():
             raise ValueError("Expected a finite absolute R1 action chunk (50, 16)")
         if self.stage == "baseline":
+            print(f"R1 step={sim_step} phase={phase} instruction={example.get('task')}", flush=True)
             return candidate[:remaining]
         if self.stage == "prefix":
             return candidate[: min(self.prefix, remaining)]

@@ -487,7 +487,7 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
         if max_sim_steps is None:
             max_sim_steps = gym.spec(env_id).max_episode_steps
         env_kwargs["max_episode_steps"] = max_sim_steps
-        if hybrid.stage == "tool_call":
+        if hybrid.stage in ("baseline", "tool_call"):
             env_kwargs["render_backend"] = "cuda:0"
         if waypoint_budget is None:
             waypoint_budget = max_sim_steps
