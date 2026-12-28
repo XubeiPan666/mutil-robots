@@ -29,7 +29,7 @@ def run_episode(args, env, planner, env_id, tracker, hybrid, phase, phases, exam
     steps = waypoints = predictions = 0
     end_reason = None
     try:
-        if hybrid.stage == "tool_call":
+        if hybrid.stage in ("tool_call", "pure_gpt"):
             return hybrid.run(args, env, planner, env_id, tracker, example, build_input, max_sim_steps)
         while end_reason is None:
             if hybrid.stage in PLANNING_STAGES:

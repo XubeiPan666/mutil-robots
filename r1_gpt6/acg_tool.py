@@ -7,6 +7,7 @@ import numpy as np
 import yaml
 
 from .controller import CAMERAS, write_json
+from .generate import GENERATION_INSTRUCTIONS, MAX_WAYPOINTS_PER_TURN, generation_schema
 from .reviewer import png
 from .robofactory import generate
 from .robofactory.tool_policy import ToolPolicy
@@ -252,13 +253,15 @@ class ACGTool:
     output: Path
     stage = "tool_call"
 
+    def make_policy(self, planner, dt, limit):
+        policy_cls = BowlPolicy if self.task == "stack_bowls" else PairedPolicy
+        return policy_cls(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
+                          dt, limit, dynamic=True, task_spec=task_spec(self.task, self.condition))
+
     def run(self, args, env, planner, env_id, tracker, example, build_input, limit):
         from script.MACG.eval_common.eval_hooks import finalize_episode_metrics, sample_progress
 
-        policy_cls = BowlPolicy if self.task == "stack_bowls" else PairedPolicy
-        policy = policy_cls(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
-                            1. / env.unwrapped.control_freq, limit, dynamic=True,
-                            task_spec=task_spec(self.task, self.condition))
+        policy = self.make_policy(planner, 1. / env.unwrapped.control_freq, limit)
         started = monotonic()
         steps = decisions = waypoints = 0
         end = None
@@ -307,3 +310,73 @@ class ACGTool:
                        policy_waypoints=waypoints, gpt_calls=policy.calls, r1_arm_proposals=metrics["r1_predictions"],
                        r1_predictions=policy.tool_calls, elapsed_s=monotonic()-started)
         return metrics
+
+
+PURE_INSTRUCTIONS = GENERATION_INSTRUCTIONS.replace(
+    "Follow the supplied current instruction for each arm.",
+    "Infer the current phase and choose each arm's actions yourself. "
+    "global_image is shared and image_agentN is the wrist view of panda-N.",
+)
+
+
+def basic_goal(task, condition):
+    """Static condition only. No oracle phase, arm commands, thresholds or recovery hints."""
+    if condition not in TASKS[task].conditions:
+        raise ValueError("Unsupported task condition")
+    sync = condition in ("sync", "syncreorder")
+    reverse = condition in ("reorder", "syncreorder")
+    pairs = {"stack_cubes": ("blue cube", "green cube"), "stack_bowls": ("left bowl", "right bowl"),
+             "place_burger_fries": ("burger", "fries"), "push_cubes": ("blue cube", "green cube")}
+    if task in pairs:
+        first, second = reversed(pairs[task]) if reverse else pairs[task]
+        if task == "push_cubes":
+            timing = "concurrently, leading with" if sync else "in sequence, starting with"
+            return f"Push both cubes into the marked region {timing} the {first}."
+        if task == "place_burger_fries":
+            goal = f"Place both the burger and fries on the central tray, the {first} first."
+        else:
+            target = "central tray" if task == "stack_bowls" else "marked target"
+            goal = f"Stack the {second} on the {first} at the {target}."
+        timing = "Pick up both simultaneously." if sync else f"Place the {first} before picking up the {second}."
+        return f"{goal} {timing}"
+    if task in ("place_object_cabinet", "place_object_bowl_cabinet"):
+        item = "green box" if task == "place_object_cabinet" else "bowl"
+        timing = "Grasp the handle and item simultaneously." if sync else "Open the drawer before picking up the item."
+        return f"Put the {item} inside the drawer. {timing}"
+    if task == "place_cube_in_bowl":
+        timing = "Pick up both simultaneously." if sync else "Place the bowl before picking up the cube."
+        return f"Put the cube inside the bowl on the central tray. {timing}"
+    if task == "place_can_basket":
+        timing = "Pick up both simultaneously." if sync else "Lift the basket before picking up the can."
+        return f"Put the can inside the lifted basket. {timing}"
+    raise ValueError(task)
+
+
+class DirectPolicy(PairedPolicy):
+    """Only the Cartesian generator is exposed. Share observation, execution and metering."""
+
+    def decide(self, session, args, folder, obs, state, steps, index):
+        if session is not None or args is not None:
+            raise ValueError("Pure GPT cannot use R1")
+        self.observe(folder, obs, steps, index)
+        cap = min(MAX_WAYPOINTS_PER_TURN, self.limit - steps)
+        req = dict(self.state, operation="GENERATE", max_points=cap, sim_time_s=steps * self.dt)
+        write_json(folder / "request.json", req)
+        reply, points = self._request(req, generation_schema(cap),
+                                      lambda raw: generate.validate(raw["points"], len(self.names), cap))
+        write_json(folder / "review.json", reply)
+        self.route = "direct"
+        self.prompts = {}
+        self.modes = dict.fromkeys(self.names, self.route)
+        self.points_started = 0
+        self.requested = len(points)
+        return self._direct(points)
+
+
+class PureGPT(ACGTool):
+    stage = "pure_gpt"
+
+    def make_policy(self, planner, dt, limit):
+        spec = (basic_goal(self.task, self.condition), None, {name: [] for name in NAMES})
+        return DirectPolicy(self.task, self.reviewer, list(NAMES), planner, planner.env_agent,
+                            dt, limit, task_spec=spec)

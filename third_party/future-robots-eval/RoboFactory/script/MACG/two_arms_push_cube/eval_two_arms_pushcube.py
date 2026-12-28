@@ -480,7 +480,7 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
 
     if hybrid is not None:
         env_kwargs["max_episode_steps"] = max_sim_steps
-        if hybrid.stage == "tool_call":
+        if hybrid.stage in ("tool_call", "pure_gpt"):
             env_kwargs["render_backend"] = "cuda:0"
     env: BaseEnv = gym.make(env_id, **env_kwargs)
 
@@ -541,6 +541,12 @@ def main(args: Args, hybrid=None, waypoint_budget=None, max_sim_steps=None):
 
     init_qpos_1 = raw_obs['agent']['panda-1']['qpos'].squeeze(0)[:-2].numpy()
     init_qpos_1 = np.append(init_qpos_1, planner.gripper_state[1])
+
+    if hybrid is not None and hybrid.stage == "pure_gpt":
+        from r1_gpt6.execution import run_episode
+        return run_episode(args, env, planner, env_id, progress_tracker, hybrid, None, None,
+                           get_unified_model_input(raw_obs, init_qpos_0, init_qpos_1, ""),
+                           None, None, get_unified_model_input, None, waypoint_budget, max_sim_steps)
 
     phase_detector = None
     if args.phase_config is not None:

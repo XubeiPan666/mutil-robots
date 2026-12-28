@@ -181,3 +181,49 @@ def test_repeated_holds_are_scored_without_replaying_the_same_command(monkeypatc
     assert "replan" in requests[1]
     assert metrics["sim_steps"] == 1 and metrics["gpt_calls"] == 4
     assert not metrics["task_success"] and metrics["end_reason"] == "repeated_hold"
+
+
+def test_autonomous_direct_control_no_phase_or_proposals(monkeypatch, tmp_path):
+    from r1_gpt6.acg_tool import PureGPT, basic_goal
+
+    for task, spec in TASKS.items():
+        assert len({basic_goal(task, c) for c in spec.conditions}) == len(spec.conditions)
+    arm = NS(q=np.zeros(9), measured=np.eye(4), bounded_step=lambda goal, q: q)
+    monkeypatch.setattr(hybrid, "RobotArm", lambda *_: arm)
+    monkeypatch.setitem(sys.modules, "script.MACG.eval_common.eval_hooks",
+                        NS(sample_progress=lambda *_: None, finalize_episode_metrics=lambda _, **kw: kw))
+    agent = NS(robot=NS(get_qpos=lambda: np.zeros(9)))
+    planner = NS(planner=[None, None], env_agent=[agent, agent])
+    example = dict.fromkeys(CAMERAS, np.zeros((4, 4, 3), dtype=np.uint8))
+    example.update(task="oracle", object_pose="oracle")
+    rpc = NS(total={}, limits=None)
+    commands = []
+
+    def review(prompt, images, schema):
+        req = json.loads(prompt)
+        i = req["step_id"]
+        assert "oracle" not in prompt
+        assert not {"choices", "skill_guidance", "current_phase", "instructions", "proposal"} & req.keys()
+        assert len(images) == (3 if i == 0 else 6)
+        assert req["max_points"] == schema["properties"]["points"]["maxItems"] == (50 if i == 0 else 1)
+        if i:
+            assert req["previous"]["execution"]["stop"] == 50
+        rpc.total = dict(totalTokens=100 * (i + 1))
+        return dict(points=[[0, 0, 0, 1, 0, 0, 0, 1] * 2] * req["max_points"])
+
+    def step(cmd):
+        commands.append(cmd)
+        return {}, 0, False, len(commands) == 51, dict(success=len(commands) == 51)
+
+    episode = tmp_path / "attempt-1/episode"
+    episode.mkdir(parents=True)
+    policy = PureGPT("stack_bowls", "sync", NS(review_content=review, rpc=rpc), None, None, episode)
+    result = policy.run(NS(seed=1000, status="", phase_config=""), NS(unwrapped=NS(control_freq=20), step=step),
+                        planner, "bowl", None, example, lambda *_: example, 51)
+    assert result["task_success"] and result["policy_waypoints"] == 51
+    assert result["r1_predictions"] == result["tool_calls"] == 0
+    assert result["gpt_calls"] == 2 and result["tokens"]["totalTokens"] == 200
+    assert json.loads((episode / "decision_0000/usage.json").read_text())["total"]["totalTokens"] == 100
+    (episode / "metrics.json").write_text(json.dumps(result))
+    assert completed(tmp_path, "pure_gpt") == result
+    assert completed(tmp_path) is None and completed(tmp_path, "tool_call") is None

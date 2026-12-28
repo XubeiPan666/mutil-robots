@@ -17,8 +17,9 @@ from .tasks import TASKS
 def completed(seed_dir, stage="generate"):
     for metrics in sorted(seed_dir.glob("attempt-*/episode/metrics.json")):
         result = json.loads(metrics.read_text(encoding="utf8"))
-        matches = (result.get("stage") == "tool_call" if stage == "tool_call" else
-                   result.get("stage") != "tool_call" and result.get("r1_predictions") == 0)
+        matches = result.get("stage", "generate") == stage
+        if stage != "tool_call":
+            matches = matches and result.get("r1_predictions") == 0
         if type(result.get("task_success")) is bool and matches:
             return result
     return None
@@ -70,7 +71,7 @@ async def run_batch(episodes, settings, workers, port=20011, gpus=None):
             if code:
                 (attempt / "failed").write_text(str(code), encoding="utf8")
                 error = attempt / "episode/error.json"
-                if stage == "tool_call" and error.is_file():
+                if stage in ("tool_call", "pure_gpt") and error.is_file():
                     detail = error.read_text(encoding="utf8").lower()
                     if any(key in detail for key in ("usage limit", "insufficient_quota", "not logged in")):
                         stopped.set()
@@ -120,7 +121,7 @@ def main():
     parser.add_argument("--first-seed", type=int, default=1000)
     parser.add_argument("--episodes", type=int, default=20, help="Episodes per task and condition")
     parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--stage", choices=["generate", "tool_call"], default="generate")
+    parser.add_argument("--stage", choices=["generate", "tool_call", "pure_gpt"], default="generate")
     parser.add_argument("--port", type=int, default=20011)
     parser.add_argument("--gpus", nargs="+", help="One visible CUDA UUID per worker")
     parser.add_argument("--max-sim-steps", type=int, default=4000)
@@ -134,8 +135,8 @@ def main():
     else:
         if args.gpus and args.workers != len(args.gpus):
             parser.error("Supply one GPU per worker")
-        if args.stage == "tool_call" and args.reviewer != "codex":
-            parser.error("tool_call requires Codex")
+        if args.stage in ("tool_call", "pure_gpt") and args.reviewer != "codex":
+            parser.error(f"{args.stage} requires Codex")
         if min(args.episodes, args.workers, args.max_sim_steps) < 1:
             parser.error("episodes, workers and max-sim-steps must be positive")
         if args.first_seed < 0 or args.first_seed + args.episodes > 2**32:
@@ -150,6 +151,8 @@ def main():
             parser.error("no supported task and condition combinations selected")
         settings = dict(cases=cases, first_seed=args.first_seed, episodes=args.episodes,
                         max_sim_steps=args.max_sim_steps, reviewer=args.reviewer, model=MODEL, effort=EFFORT)
+        if args.stage == "pure_gpt":
+            settings.update(stage=args.stage)
         if args.stage == "tool_call":
             from .rollout import R1Client
             settings.update(stage=args.stage, checkpoint=R1Client(f"http://127.0.0.1:{args.port}").health_check()["checkpoint"])

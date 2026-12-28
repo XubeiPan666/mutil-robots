@@ -51,7 +51,7 @@ class R1Client:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True,
-                        choices=["baseline", "observe", "prefix", "correct", *PLANNING_STAGES, "schedule", "generate", "tool_call"])
+                        choices=["baseline", "observe", "prefix", "correct", *PLANNING_STAGES, "schedule", "generate", "tool_call", "pure_gpt"])
     parser.add_argument("--task", choices=TASKS, default="stack_cubes")
     parser.add_argument("--condition", default="indomain", choices=["indomain", "reorder", "sync", "syncreorder"])
     parser.add_argument("--release-policy", choices=["matched50"],
@@ -65,9 +65,9 @@ def main():
     parser.add_argument("--max-sim-steps", type=int, default=4000)
     parser.add_argument("--max-waypoints", type=int, help="Optional tighter policy waypoint budget")
     args = parser.parse_args()
-    tool = args.stage == "tool_call"
-    if tool and (args.reviewer != "codex" or args.max_waypoints is not None):
-        parser.error("tool_call uses Codex and --max-sim-steps only")
+    autonomous = args.stage in ("tool_call", "pure_gpt")
+    if autonomous and (args.reviewer != "codex" or args.max_waypoints is not None):
+        parser.error(f"{args.stage} uses Codex and --max-sim-steps only")
     if args.release_policy and args.stage not in ("correct", *PLANNING_STAGES):
         parser.error("--release-policy requires correct, plan_correct or plan_only")
     if args.stage in PLANNING_STAGES and args.task != "place_object_bowl_cabinet":
@@ -88,7 +88,7 @@ def main():
     factory = Path(__file__).resolve().parents[1] / "third_party/future-robots-eval/RoboFactory"
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    generates = args.stage == "generate"
+    generates = args.stage in ("generate", "pure_gpt")
     client = None if generates else R1Client(f"http://127.0.0.1:{args.port}", args.seed)
     reviewer = None
     reviewer_workspace = None
@@ -101,7 +101,7 @@ def main():
         evaluator = import_module(task.evaluator)
 
         evaluator.client = client
-        uses_gpt = tool or generates or args.stage in ("observe", "correct", *PLANNING_STAGES, "schedule")
+        uses_gpt = autonomous or generates or args.stage in ("observe", "correct", *PLANNING_STAGES, "schedule")
         write_json(
             out / "run.json",
             dict(
@@ -117,7 +117,7 @@ def main():
                 prefix=args.prefix if args.stage == "prefix" else None,
                 max_sim_steps=args.max_sim_steps,
                 max_waypoints=args.max_waypoints,
-                max_generated_waypoints=MAX_WAYPOINTS_PER_TURN if generates or tool else None,
+                max_generated_waypoints=MAX_WAYPOINTS_PER_TURN if generates or autonomous else None,
             ),
         )
         if uses_gpt:
@@ -135,18 +135,20 @@ def main():
                     "The following action review rules apply only on REVIEW calls.\n" + INSTRUCTIONS
                 )
             timeout = GENERATION_TIMEOUT if generates else 300
-            if tool:
-                from .acg_tool import ACGTool, TOOL_INSTRUCTIONS
+            if autonomous:
+                from .acg_tool import ACGTool, PureGPT, PURE_INSTRUCTIONS, TOOL_INSTRUCTIONS
                 from .robofactory.rollout import Meter
                 reviewer_workspace = TemporaryDirectory(prefix="acg-tool-")
-                reviewer = CodexReviewer(reviewer_workspace.name, 600, factory=Meter, instructions=TOOL_INSTRUCTIONS)
+                instructions = PURE_INSTRUCTIONS if generates else TOOL_INSTRUCTIONS
+                reviewer = CodexReviewer(reviewer_workspace.name, 600, factory=Meter, instructions=instructions)
             elif args.reviewer == "api":
                 reviewer = ApiReviewer(timeout=timeout, instructions=instructions)
             else:
                 reviewer_workspace = TemporaryDirectory(prefix="r1-review-")
                 reviewer = CodexReviewer(reviewer_workspace.name, timeout=timeout, instructions=instructions)
-        if tool:
-            hybrid = ACGTool(args.task, args.condition, reviewer, client, health["checkpoint"], out)
+        if autonomous:
+            driver = PureGPT if generates else ACGTool
+            hybrid = driver(args.task, args.condition, reviewer, client, None if generates else health["checkpoint"], out)
         else:
             coordinator = GenerationController if generates else Coordinator
             hybrid = coordinator(args.stage, reviewer, out, args.prefix, args.condition, args.seed,
