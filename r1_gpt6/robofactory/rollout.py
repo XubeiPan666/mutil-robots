@@ -276,7 +276,11 @@ def main():
                 instructions += semantic.INSTRUCTIONS
             if args.r1_controller == temporal.CONTROLLER:
                 instructions += temporal.INSTRUCTIONS
-            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
+            reviewer_type = CodexReviewer
+            if args.r1_controller == "tool_call" and os.getenv("RF_CODEX_RECOVERY") == "1":
+                from .recovery import recovering
+                reviewer_type = recovering(CodexReviewer)
+            reviewer = reviewer_type(args.output, 600, factory=Meter, instructions=instructions)
         elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
