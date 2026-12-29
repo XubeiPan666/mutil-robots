@@ -60,6 +60,8 @@ def main():
         args.root = args.root / (args.r1_controller if hybrid else {"legacy": "r1", "acg": "r1_acg"}[args.r1_controller])
     if args.sd == "off":
         args.root /= "without_sd"
+    if args.jar == "off":
+        args.root /= "without_jar"
     if len(set(args.gpus)) != len(args.gpus):
         p.error("Duplicate devices")
     sizes = args.resolutions or [RESOLUTIONS[0]]
@@ -106,6 +108,8 @@ def main():
                                 "--r1-controller", args.r1_controller])
                 if args.sd == "off":
                     cmd.extend(["--sd", "off"])
+                if args.jar == "off":
+                    cmd.extend(["--jar", "off"])
                 if args.smoke:
                     cmd.append("--smoke")
                 if args.wrist_camera:

@@ -26,7 +26,9 @@ RESOLUTIONS = ("320x240", "640x480", "1280x720", "1920x1080")
 
 def add_gpt_options(parser):
     parser.add_argument("--sd", choices=["on", "off"], default="on",
-                        help="Selective delegation in tool_call. Off requires all R1 proposals before review.")
+                        help="Selective delegation in tool_call. Off requires R1 on every arm.")
+    parser.add_argument("--jar", choices=["on", "off"], default="on",
+                        help="Joint action review. Off executes delegated actions unseen and unchanged.")
     cams = parser.add_mutually_exclusive_group()
     cams.add_argument("--wrist-camera", action="store_true", help="Original 90 degree hand camera")
     cams.add_argument("--acg-wrist", action="store_true", help="ACG 120 degree TCP camera on every arm")
@@ -36,6 +38,8 @@ def add_gpt_options(parser):
 def check_gpt_options(parser, args):
     if args.sd == "off" and args.r1_controller != "tool_call":
         parser.error("--sd off requires --r1-controller tool_call")
+    if args.jar == "off" and args.r1_controller != "tool_call":
+        parser.error("--jar off requires --r1-controller tool_call")
     if args.max_sim_steps is not None and args.max_sim_steps < 1:
         parser.error("--max-sim-steps must be positive")
     if args.r1_port is not None:
@@ -238,7 +242,7 @@ def main():
     if args.max_sim_steps is not None:
         meta["max_sim_steps"] = args.max_sim_steps
     if args.r1_controller == "tool_call":
-        meta.update(selective_delegation=args.sd == "on", joint_action_review=True)
+        meta.update(selective_delegation=args.sd == "on", joint_action_review=args.jar == "on")
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     if dynamic:
@@ -260,7 +264,7 @@ def main():
         if hybrid:
             if args.r1_controller == "tool_call":
                 from . import tool_schema
-                INSTRUCTIONS = tool_schema.ALL_ARM_INSTRUCTIONS if args.sd == "off" else tool_schema.INSTRUCTIONS
+                INSTRUCTIONS = tool_schema.instructions(args.sd, args.jar)
             elif args.r1_controller in JOINT:
                 from .hybrid import JOINT_INSTRUCTIONS as INSTRUCTIONS
             elif dynamic:

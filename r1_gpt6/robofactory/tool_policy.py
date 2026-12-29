@@ -24,6 +24,7 @@ class ToolPolicy(Hybrid):
             self.goal, self.technique = task_guidance(task)
         self.tool_calls = self.direct_points = self.direct_ticks = self.review_ticks = 0
         self.review_retries = 0
+        self.blind_calls = self.blind_retries = self.unreviewed_batches = 0
         self.r1_seconds = 0.
         self.checkpoint = None
         self.skills = Counter()
@@ -47,6 +48,8 @@ class ToolPolicy(Hybrid):
                 self.retries += 1
                 if label == "TOOL_REVIEW":
                     self.review_retries += 1
+                elif label == "BLIND_EXECUTE":
+                    self.blind_retries += 1
                 prompt = f"{label} validation failed: {exc}. Nothing executed. Correct the same response."
 
     def decide(self, session, args, folder, obs, state, steps, index):
@@ -56,10 +59,13 @@ class ToolPolicy(Hybrid):
         req = dict(self.state, operation="ACT", request_id=uuid.uuid4().hex,
                    choices=self.options, max_points=cap)
         force_all = getattr(args, "sd", "on") == "off"
+        blind = getattr(args, "jar", "on") == "off"
         if force_all:
             if set(self.options) != set(self.names) or not all(self.options.values()):
                 raise ValueError("Missing skill vocabulary for one or more arms")
             req["require_all_arms"] = True
+            if blind:
+                req["choose_steps_now"] = True
         write_json(folder / "request.json", req)
         act, (skills, points) = self._request(
             req, tool_schema.act_schema(req), lambda raw: self.parse_act(req, raw))
@@ -83,7 +89,10 @@ class ToolPolicy(Hybrid):
         start = time.monotonic()
         chunk, preview, checkpoint = self.predict(
             session, args, obs, state, index, self.names, self.arms, skills)
-        if force_all and (set(preview) != set(self.names) or any(len(v) != 50 for v in preview.values())):
+        if blind:
+            if chunk.shape != (50, len(self.names), 8):
+                raise ValueError("Expected 50 R1 action rows")
+        elif force_all and (set(preview) != set(self.names) or any(len(v) != 50 for v in preview.values())):
             raise ValueError("Joint review requires 50 candidate points for every arm")
         elapsed = time.monotonic() - start
         if self.checkpoint is not None and self.checkpoint != checkpoint:
@@ -92,9 +101,31 @@ class ToolPolicy(Hybrid):
         self.r1_seconds += elapsed
         self.tool_calls += 1
         self.skills.update(skills.values())
+        # Keep proposals in memory until the blind response is final. Never pass
+        # the current prediction or a preview to the second request or its schema.
+        if blind:
+            self.unreviewed_batches += 1
+            self.modes = {k: "raw_r1" if k in skills else "generate" for k in self.names}
+            self.responses.update(self.modes[k] for k in skills)
+            if force_all:
+                self.requested = act["decision"]["steps"]
+                selected = chunk[:self.requested].copy()
+            else:
+                self.blind_calls += 1
+                request = dict(self.state, operation="BLIND_EXECUTE", request_id=uuid.uuid4().hex,
+                               instructions=skills, prefix_cap=cap,
+                               generate_for=[k for k in self.names if k not in skills])
+                write_json(folder / "blind_request.json", request)
+                reply, (selected, self.corrections) = self._request(
+                    request, tool_schema.blind_schema(request),
+                    lambda raw: tool_schema.blind_select(request, raw, chunk, self.arms))
+                write_json(folder / "blind.json", reply)
+                self.requested = reply["steps"]
         # Save only actual proposals in the same order as the names in instructions.
         np.save(folder / "prediction.npy", chunk[:, [self.names.index(k) for k in skills]])
         write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills)))
+        if blind:
+            return selected
         request = dict(self.state, operation="TOOL_REVIEW", stage="plan_correct",
                        release_policy="adaptive", request_id=uuid.uuid4().hex,
                        instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
@@ -134,7 +165,8 @@ class ToolPolicy(Hybrid):
         if self.recovering:
             recovery["episode_" + end] += 1
         return dict(calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total,
-                    gpt_reviews=self.tool_calls + self.review_retries, changed_decisions=self.changed,
+                    gpt_reviews=self.tool_calls - self.unreviewed_batches + self.review_retries,
+                    blind_requests=self.blind_calls + self.blind_retries, changed_decisions=self.changed,
                     direct_decisions=decisions - self.tool_calls, tool_calls=self.tool_calls,
                     direct_points=self.direct_points, direct_ticks=self.direct_ticks, tool_ticks=self.review_ticks,
                     r1_predictions=sum(self.skills.values()), checkpoint=self.checkpoint, r1_seconds=self.r1_seconds,

@@ -61,6 +61,31 @@ The following rules apply only to TOOL_REVIEW:
 INSTRUCTIONS = _COMMON + _SELECT + _REVIEW
 ALL_ARM_INSTRUCTIONS = _COMMON + _ALL + _REVIEW
 
+_BLIND = """
+BLIND_EXECUTE: same observation. Keep the assigned skills. R1 controls all arms
+listed in instructions. Their motion is hidden and will execute unchanged.
+Choose one shared steps count from 1 through prefix_cap and give a visible reason.
+Use longer intervals for clear motion and shorter intervals for contact or handoffs.
+Only supply points for the arms in generate_for, including timed holds for idle arms.
+When generate_for is empty, return only request_id, reason and steps.
+For each such arm give 1..steps timed TCP targets. Each tcp is
+[x,y,z,qw,qx,qy,qz,gripper] in absolute world metres, unit wxyz, -1 closed to +1 open.
+Track each point through its inclusive until_step, strictly increasing from at
+least 1 and ending at steps. Each step is one synchronized control tick. Tracking
+is bounded to 2 cm, 0.1 rad and 0.05 rad/joint per tick. No further tool call.
+"""
+
+
+def instructions(sd, jar):
+    if jar == "on":
+        return ALL_ARM_INSTRUCTIONS if sd == "off" else INSTRUCTIONS
+    if sd == "off":
+        return _COMMON.replace("ACT and TOOL_REVIEW", "ACT") + _ALL + (
+            "Choose steps in 1..max_points now. The assigned arms execute that many "
+            "synchronized control ticks of the raw R1 motion without further input.")
+    return (_COMMON.replace("TOOL_REVIEW", "BLIND_EXECUTE")
+            + _SELECT.replace("an extra review", "an extra decision") + _BLIND)
+
 
 def task_text(success, roles, technique, recovery):
     """Use the same static task sections for ACT and TOOL_REVIEW on both benchmarks."""
@@ -82,6 +107,9 @@ def act_schema(req):
     if req.get("require_all_arms"):
         skills = {k: dict(type="string", enum=v) for k, v in options.items()}
     call = _object(action_type=dict(type="string", enum=["call_r1"]), skills=_object(**skills))
+    if req.get("choose_steps_now"):
+        call["properties"]["steps"] = dict(type="integer", minimum=1, maximum=req["max_points"])
+        call["required"].append("steps")
     outcomes = ["not_started"] if req["step_id"] == 0 else ["progressing", "failed", "uncertain", "recovered"]
     return _object(request_id=dict(type="string", enum=[req["request_id"]]),
                    previous_outcome=dict(type="string", enum=outcomes),
@@ -99,7 +127,12 @@ def parse_act(req, reply):
         raise ValueError("All arms require an R1 skill before joint review")
     if choice["action_type"] == "direct" and set(choice) == {"action_type", "points"}:
         return {}, generate.validate(choice["points"], len(options), req["max_points"])
-    if choice["action_type"] != "call_r1" or set(choice) != {"action_type", "skills"}:
+    expected = {"action_type", "skills"}
+    if req.get("choose_steps_now"):
+        expected.add("steps")
+        if type(choice.get("steps")) is not int or not 1 <= choice["steps"] <= req["max_points"]:
+            raise ValueError("Choose steps in 1..max_points")
+    if choice["action_type"] != "call_r1" or set(choice) != expected:
         raise ValueError("Select direct or call_r1")
     skills = choice["skills"]
     if not isinstance(skills, dict) or set(skills) != set(options):
@@ -120,3 +153,39 @@ def review_schema(req):
             fields[name] = next(obj for obj in fields[name]["anyOf"]
                                 if obj["properties"]["mode"]["enum"] == ["generate"])
     return result
+
+
+def blind_schema(req):
+    cap = req["prefix_cap"]
+    count = dict(type="integer", minimum=1, maximum=cap)
+    fields = dict(request_id=dict(type="string", enum=[req["request_id"]]),
+                  reason=dict(type="string"), steps=count)
+    if req["generate_for"]:
+        point = _object(until_step=count, tcp=dict(type="array", minItems=8, maxItems=8,
+                                                   items=dict(type="number")))
+        points = dict(type="array", minItems=1, maxItems=cap, items=point)
+        fields["arms"] = _object(**{k: _object(points=points) for k in req["generate_for"]})
+    return _object(**fields)
+
+
+def blind_select(req, reply, chunk, arms):
+    # The only writable slots are the complement of the ACT assignments.
+    names = req["arm_order"]
+    free = [k for k in names if k not in req["instructions"]]
+    keys = {"request_id", "reason", "steps"} | ({"arms"} if free else set())
+    if (set(reply) != keys or reply["request_id"] != req["request_id"]
+            or not reply["reason"].strip() or set(reply.get("arms", {})) != set(free)):
+        raise ValueError("Supply only the requested unassigned arms and current request ID")
+    steps = reply["steps"]
+    if type(steps) is not int or not 1 <= steps <= min(req["prefix_cap"], len(chunk)):
+        raise ValueError("Choose steps in 1..prefix_cap")
+    selected = chunk[:steps].copy()
+    corrections = {}
+    for name in free:
+        i = names.index(name)
+        action = reply["arms"][name]
+        if set(action) != {"points"}:
+            raise ValueError("Provide timed points only")
+        goals, selected[:, i, 7] = adaptive.generated(action["points"], steps)
+        corrections[i] = (arms[i], goals)
+    return selected, corrections

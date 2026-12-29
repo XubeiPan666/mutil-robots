@@ -11,7 +11,9 @@ def predict_robot_action(session, args, obs, state, index, names, arms, skills):
     prompts = [skills[names[i]] for i in indices]
     actions, checkpoint = infer(session, args, state, frames(obs, len(names)), prompts, index,
                                 arm_indices=indices)
-    preview = {names[i]: arms[i].preview(actions[:, j]) for j, i in enumerate(indices)}
+    preview = {}
+    if getattr(args, "jar", "on") == "on":
+        preview = {names[i]: arms[i].preview(actions[:, j]) for j, i in enumerate(indices)}
     # Unrequested slots are never previewed. adaptive.select requires timed GPT targets
     # for all their ticks, and Hybrid.resolve replaces all seven joints before step().
     chunk = np.zeros((50, len(names), 8), dtype=actions.dtype)

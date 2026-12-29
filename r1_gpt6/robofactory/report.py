@@ -30,7 +30,7 @@ def report_tools(rows):
     print(f"Direct rounds={total('direct_decisions')}/{rounds}  R1 batches={total('tool_calls')}/{rounds} "
           f"({ratio(total('tool_calls'), rounds)})  arm proposals={predictions}")
     print(f"Direct waypoints={total('direct_points')}  direct ticks={total('direct_ticks')}  "
-          f"reviewed ticks={total('tool_ticks')}  calls/episode={total('calls')/len(rows):.2f}  "
+          f"tool ticks={total('tool_ticks')}  calls/episode={total('calls')/len(rows):.2f}  "
           f"minutes/episode={total('seconds')/len(rows)/60:.2f}  GPT wait={total('wait_s'):.1f}s  "
           f"R1 wait={total('r1_seconds'):.1f}s")
     tokens = [(r.get("tokens") or {}).get("totalTokens") for r in rows]
@@ -42,7 +42,7 @@ def report_tools(rows):
             counts.update(r[key])
         print(key, dict(counts))
         if key == "proposal_modes":
-            for mode in ("student", "edit", "eef", "generate"):
+            for mode in ("student", "edit", "eef", "generate", "raw_r1"):
                 print(f"  {mode}: {ratio(counts[mode], predictions)}")
     failures = sum(r["previous_outcomes"].get("direct:failed", 0) for r in rows)
     print("R1 requests following GPT-reported direct failure:", ratio(total("tool_after_failed_direct"), failures))
