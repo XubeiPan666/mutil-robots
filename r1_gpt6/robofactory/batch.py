@@ -58,6 +58,8 @@ def main():
         if not 1 <= args.r1_prefix <= 50 or len(args.r1_port) > len(args.gpus):
             p.error("Use prefix 1..50 and at least one simulator per service")
         args.root = args.root / (args.r1_controller if hybrid else {"legacy": "r1", "acg": "r1_acg"}[args.r1_controller])
+    if args.sd == "off":
+        args.root /= "without_sd"
     if len(set(args.gpus)) != len(args.gpus):
         p.error("Duplicate devices")
     sizes = args.resolutions or [RESOLUTIONS[0]]
@@ -102,6 +104,8 @@ def main():
                 if args.r1_port is not None:
                     cmd.extend(["--r1-port", str(port), "--r1-prefix", str(args.r1_prefix),
                                 "--r1-controller", args.r1_controller])
+                if args.sd == "off":
+                    cmd.extend(["--sd", "off"])
                 if args.smoke:
                     cmd.append("--smoke")
                 if args.wrist_camera:

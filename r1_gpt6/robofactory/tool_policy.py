@@ -55,6 +55,11 @@ class ToolPolicy(Hybrid):
         cap = min(50, self.limit - steps)
         req = dict(self.state, operation="ACT", request_id=uuid.uuid4().hex,
                    choices=self.options, max_points=cap)
+        force_all = getattr(args, "sd", "on") == "off"
+        if force_all:
+            if set(self.options) != set(self.names) or not all(self.options.values()):
+                raise ValueError("Missing skill vocabulary for one or more arms")
+            req["require_all_arms"] = True
         write_json(folder / "request.json", req)
         act, (skills, points) = self._request(
             req, tool_schema.act_schema(req), lambda raw: self.parse_act(req, raw))
@@ -78,6 +83,8 @@ class ToolPolicy(Hybrid):
         start = time.monotonic()
         chunk, preview, checkpoint = self.predict(
             session, args, obs, state, index, self.names, self.arms, skills)
+        if force_all and (set(preview) != set(self.names) or any(len(v) != 50 for v in preview.values())):
+            raise ValueError("Joint review requires 50 candidate points for every arm")
         elapsed = time.monotonic() - start
         if self.checkpoint is not None and self.checkpoint != checkpoint:
             raise ValueError("R1 checkpoint changed within episode")

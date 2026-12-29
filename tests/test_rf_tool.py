@@ -201,3 +201,55 @@ def test_batch_controller(monkeypatch, tmp_path):
 
     monkeypatch.setattr(batch.subprocess, "run", run)
     batch.main()
+
+
+@pytest.mark.parametrize("task", TASKS)
+def test_without_sd(monkeypatch, tmp_path, task):
+    from r1_gpt6.robofactory.tool_policy import ToolPolicy
+
+    options = hybrid.choices(task)
+    names = list(options)
+    assert len(names) == TASKS[task][0]
+    skills = {k: choices[0] for k, choices in options.items()}
+    seen = []
+    policy = ToolPolicy.__new__(ToolPolicy)
+    policy.names, policy.options, policy.limit = names, options, 4000
+    policy.folder, policy.arms, policy.images = tmp_path, [NS(base=np.eye(4)) for _ in names], {}
+    policy.previous = policy.checkpoint = None
+    policy.recovering = False
+    policy.tool_calls = policy.r1_seconds = policy.changed = 0
+    from collections import Counter
+    policy.skills, policy.responses = Counter(), Counter()
+    policy.state = dict(step_id=1, arm_order=names, remaining_sim_steps=3500)
+    policy.observe = lambda *args: None
+
+    def predict(*args):
+        seen.append("predict")
+        assert args[-1] == skills
+        return np.ones((50, len(names), 8)), {k: [{}] * 50 for k in names}, "29999"
+
+    def ask(prompt, images, schema):
+        req = json.loads(prompt)
+        seen.append(req["operation"])
+        reply = dict(request_id=req["request_id"], reason="continue")
+        if req["operation"] == "ACT":
+            decision = schema["properties"]["decision"]["properties"]
+            assert decision["action_type"]["enum"] == ["call_r1"]
+            assert all(v["type"] == "string" for v in decision["skills"]["properties"].values())
+            reply.update(previous_outcome="progressing")
+            for invalid in (dict(action_type="direct", points=[TCP * len(names)]),
+                            dict(action_type="call_r1", skills=dict(skills, **{names[-1]: None}))):
+                with pytest.raises(ValueError):
+                    tool_schema.parse_act(req, dict(reply, decision=invalid))
+            return dict(reply, decision=dict(action_type="call_r1", skills=skills))
+        assert list(req["student_eef_trajectory"]) == names
+        for k in names:
+            assert len(req["student_eef_trajectory"][k]) == 50
+            variants = schema["properties"]["arms"]["properties"][k]["anyOf"]
+            assert {v["properties"]["mode"]["enum"][0] for v in variants} == {"student", "edit", "eef", "generate"}
+        return dict(reply, steps=17, arms={k: dict(mode="student") for k in names}, assessment=assessment())
+
+    policy.ask, policy.predict = ask, predict
+    selected = policy.decide(None, NS(sd="off"), tmp_path, None, None, 500, 1)
+    assert seen == ["ACT", "predict", "TOOL_REVIEW"]
+    assert selected.shape == (17, len(names), 8)

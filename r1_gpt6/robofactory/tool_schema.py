@@ -2,7 +2,7 @@
 from ..upstream.gate_assessment import GATE_INSTRUCTION
 from . import adaptive, generate
 
-INSTRUCTIONS = """Control all arms jointly from the task, measurements, execution history
+_COMMON = """Control all arms jointly from the task, measurements, execution history
 and RGB. Previous images precede the last execution. head_camera_agentN belongs to panda-N.
 Plan within the specified roles, ordering, simultaneous actions and continuous holds.
 Never use shell or external tools. Respond only to the current operation.
@@ -25,7 +25,9 @@ If progress stalls, recheck all success conditions. Change the approach, contact
 support instead of repeating a miss that pushes the object farther out of reach.
 When depth is unclear, try a small controlled change on one axis, then judge its
 effect in the next observation. Preserve completed work and avoid blind oscillation.
-Consider a listed R1 skill for precise contact or a direct recovery if needed.
+"""
+
+_SELECT = """Consider a listed R1 skill for precise contact or a direct recovery if needed.
 
 ACT: report previous_outcome from the last execution (not_started only on the first turn)
 and a concise visible reason. Choose exactly one decision based on expected task progress:
@@ -37,7 +39,16 @@ by a bounded update and interpolation and can consume multiple control ticks.
 listed atomic instruction per requested arm and null elsewhere. R1 is a demonstration
 policy, useful for difficult contacts, coordination or recovery. It costs an extra review.
 Prefer direct when sufficient. Reconsider strategies after misses. No motion happens yet.
+"""
 
+_ALL = """
+ACT: report previous_outcome from the last execution (not_started only on the first turn)
+and a concise visible reason. Always choose call_r1. Assign exactly one listed atomic
+instruction to EVERY arm, including waiting or supporting arms. Never use null.
+No motion happens yet. Reconsider strategies after misses.
+"""
+
+_REVIEW = """
 TOOL_REVIEW: same observation. Review all 50 points for every requested arm together.
 No further tool call. For each such arm follow, correct or replace its candidate under
 the rules below. For arms without a candidate ALWAYS use generate, including timed
@@ -45,6 +56,10 @@ holds for idle arms. Those arms do not need failure evidence. Assess intent and
 takeover evidence only for requested proposals. All arms share one control clock.
 The following rules apply only to TOOL_REVIEW:
 """ + GATE_INSTRUCTION + adaptive.ACTION_RULES
+
+
+INSTRUCTIONS = _COMMON + _SELECT + _REVIEW
+ALL_ARM_INSTRUCTIONS = _COMMON + _ALL + _REVIEW
 
 
 def task_text(success, roles, technique, recovery):
@@ -64,11 +79,13 @@ def act_schema(req):
     points = generate.schema(len(options), req["max_points"])["properties"]["points"]
     skills = {k: dict(anyOf=[dict(type="string", enum=v), dict(type="null")]) for k, v in options.items()}
     direct = _object(action_type=dict(type="string", enum=["direct"]), points=points)
+    if req.get("require_all_arms"):
+        skills = {k: dict(type="string", enum=v) for k, v in options.items()}
     call = _object(action_type=dict(type="string", enum=["call_r1"]), skills=_object(**skills))
     outcomes = ["not_started"] if req["step_id"] == 0 else ["progressing", "failed", "uncertain", "recovered"]
     return _object(request_id=dict(type="string", enum=[req["request_id"]]),
                    previous_outcome=dict(type="string", enum=outcomes),
-                   reason=dict(type="string"), decision=dict(anyOf=[direct, call]))
+                   reason=dict(type="string"), decision=call if req.get("require_all_arms") else dict(anyOf=[direct, call]))
 
 
 def parse_act(req, reply):
@@ -78,6 +95,8 @@ def parse_act(req, reply):
         raise ValueError("Invalid previous outcome")
     choice = reply["decision"]
     options = req["choices"]
+    if req.get("require_all_arms") and choice["action_type"] != "call_r1":
+        raise ValueError("All arms require an R1 skill before joint review")
     if choice["action_type"] == "direct" and set(choice) == {"action_type", "points"}:
         return {}, generate.validate(choice["points"], len(options), req["max_points"])
     if choice["action_type"] != "call_r1" or set(choice) != {"action_type", "skills"}:
@@ -86,6 +105,8 @@ def parse_act(req, reply):
     if not isinstance(skills, dict) or set(skills) != set(options):
         raise ValueError("Specify a skill or null for every arm")
     selected = {k: skills[k] for k in options if skills[k] is not None}
+    if req.get("require_all_arms") and len(selected) != len(options):
+        raise ValueError("Assign a listed R1 skill to every arm, including idle arms")
     if not selected or any(v not in options[k] for k, v in selected.items()):
         raise ValueError("Request at least one arm, using only its listed skills")
     return selected, None
