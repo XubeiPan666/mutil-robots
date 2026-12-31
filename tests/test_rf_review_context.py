@@ -54,6 +54,7 @@ def test_suger_only_and_tool_isolation(monkeypatch):
     cmd = session._factory(["unused", "app-server", "--stdio"], ".")
     assert cmd[0].endswith("/codex-suger") and cmd[-2:] == ["app-server", "--stdio"]
     assert "features.shell_tool=false" in cmd and "features.memories=false" in cmd
+    assert "features.fast_mode=false" in cmd
     monkeypatch.setenv("OPENAI_API_KEY", "forbidden")
     with pytest.raises(RuntimeError):
         session._factory(["codex"], ".")

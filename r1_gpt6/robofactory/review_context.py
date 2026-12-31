@@ -77,7 +77,7 @@ class ReviewSessions:
                 os.getenv(k) for k in ("OPENAI_API_KEY", "CODEX_API_KEY")):
             raise RuntimeError("Per-arm review requires the suger subscription environment")
         args = ["/data6/pxb/codex-homes/bin/codex-suger"]
-        for feature in ("shell_tool", "unified_exec", "apps", "memories", "multi_agent"):
+        for feature in ("fast_mode", "shell_tool", "unified_exec", "apps", "memories", "multi_agent"):
             args.extend(["-c", f"features.{feature}=false"])
         args.extend(["-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0",
                      "-c", "mcp_servers={}", *argv[1:]])

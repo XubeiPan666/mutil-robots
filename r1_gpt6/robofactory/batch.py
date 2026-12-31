@@ -83,7 +83,7 @@ def main():
     if args.review_context != "default":
         from .rollout import EFFORT, MODEL, R1_CONFIG
         manifest = dict(review_context=args.review_context, model=MODEL, effort=EFFORT, policy=R1_CONFIG,
-                        account="suger", cases=cases, controller=args.r1_controller, sd=args.sd, jar=args.jar,
+                        account="suger", speed="standard", cases=cases, controller=args.r1_controller, sd=args.sd, jar=args.jar,
                         max_sim_steps=args.max_sim_steps, prefix=args.r1_prefix, cameras=camera_dir,
                         resolutions=sizes, devices=args.gpus, workers_per_gpu=args.workers_per_gpu)
         with tempfile.NamedTemporaryFile(mode="w", dir=parent, prefix="manifest-", suffix=".json",

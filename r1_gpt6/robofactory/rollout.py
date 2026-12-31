@@ -90,6 +90,20 @@ class Meter(StdioAppServer):
         return msg
 
 
+class StandardMeter(Meter):
+    """Verify the effective account and tier on every fresh review process."""
+
+    def request(self, method, params, timeout):
+        from .subscription import check_account, check_tier
+        result = super().request(method, params, timeout)
+        if method == "account/read":
+            check_account(result["account"], os.getenv("RF_ACCOUNT_DIGEST"))
+            check_tier(super().request("config/read", {"includeLayers": False}, timeout)["config"])
+        if method == "thread/start" and result.get("serviceTier") not in (None, "default"):
+            raise RuntimeError("Expected standard service")
+        return result
+
+
 def device():
     uuid = os.environ["CUDA_VISIBLE_DEVICES"]
     if not re.fullmatch("GPU-[a-f0-9-]{36}", uuid):
@@ -250,7 +264,7 @@ def main():
         meta.update(selective_delegation=args.sd == "on", joint_action_review=args.jar == "on")
         if args.review_context != "default":
             meta.update(review_context=args.review_context, review_output="per_arm",
-                        joint_action_review=False, account="suger")
+                        joint_action_review=False, account="suger", speed="standard")
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     if dynamic:
@@ -294,7 +308,7 @@ def main():
                 reviewer_type = recovering(CodexReviewer)
             if args.review_context != "default":
                 from .review_context import ReviewSessions
-                reviewer = ReviewSessions(args.output, reviewer_type, Meter,
+                reviewer = ReviewSessions(args.output, reviewer_type, StandardMeter,
                                           WRIST_PROMPT if args.acg_wrist else "")
             else:
                 reviewer = reviewer_type(args.output, 600, factory=Meter, instructions=instructions)
