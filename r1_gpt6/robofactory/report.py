@@ -26,6 +26,12 @@ def report_tools(rows):
         return f"{n/d:.1%}" if d else "--"
 
     rounds = total("decisions")
+    if all("multi_candidate_rounds" in r for r in rows):
+        multi = total("multi_candidate_rounds")
+        touched = sum(r["multi_candidate_rounds"] > 0 for r in rows)
+        print(f"Multi-candidate rounds={multi}/{rounds}  episodes={touched}/{len(rows)}  "
+              f"mixed Keep/change={ratio(total('mixed_keep_change_rounds'), multi)}  "
+              f"per-arm reviews={total('arm_reviews')}")
     predictions = total("r1_predictions")
     print(f"Direct rounds={total('direct_decisions')}/{rounds}  R1 batches={total('tool_calls')}/{rounds} "
           f"({ratio(total('tool_calls'), rounds)})  arm proposals={predictions}")
@@ -53,10 +59,12 @@ def report_tools(rows):
                   ratio(sum(r["tool_calls"] for r in group), sum(r["decisions"] for r in group)))
 
 
-def report_hybrid(root, seed, episodes):
+def report_hybrid(root, seed, episodes, tasks=None):
     groups = [scored(root / str(i)) for i in range(seed, seed + episodes)]
+    tasks = tasks or TASKS
+    groups = [{k: v for k, v in group.items() if k in tasks} for group in groups]
     total = wins = calls = 0
-    for task in TASKS:
+    for task in tasks:
         rows = [group[task] for group in groups if task in group]
         success = sum(m["success"] for m in rows)
         rate = f"{success/len(rows):.1%}" if rows else "--"
@@ -64,7 +72,7 @@ def report_hybrid(root, seed, episodes):
         total += len(rows)
         wins += success
         calls += sum(m["calls"] for m in rows)
-    print(f"Total {total}/{len(TASKS)*episodes}, success={wins}, GPT calls in completed episodes={calls}")
+    print(f"Total {total}/{len(tasks)*episodes}, success={wins}, GPT calls in completed episodes={calls}")
     if total:
         print(f"Success rate on completed episodes: {wins/total:.2%}")
         rows = [m for group in groups for m in group.values()]
@@ -84,11 +92,13 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--episodes", type=int)
+    parser.add_argument("--tasks", nargs="+", choices=list(TASKS))
     parser.add_argument("--live-root", action="store_true", help="Read seed directories directly below root")
     parser.add_argument("--seed", type=int, default=1000)
     args = parser.parse_args()
     if args.episodes:
-        return report_hybrid(args.root if args.live_root else args.root / "plan_correct/live", args.seed, args.episodes)
+        return report_hybrid(args.root if args.live_root else args.root / "plan_correct/live",
+                             args.seed, args.episodes, args.tasks)
     results = scored(args.root)
     for task in TASKS:
         if task not in results:

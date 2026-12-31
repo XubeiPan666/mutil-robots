@@ -1,5 +1,6 @@
 """CPU checks with no network, model weights, or simulator."""
 import io
+from contextlib import nullcontext
 import json
 import sys
 from types import SimpleNamespace as NS
@@ -94,7 +95,8 @@ def test_unrequested_arms_cannot_use_fake_candidates():
 
 
 @pytest.mark.parametrize("direct_only", [False, True])
-def test_controller_loop(monkeypatch, tmp_path, direct_only):
+@pytest.mark.parametrize("context", ["default", "independent", "joint_context"])
+def test_controller_loop(monkeypatch, tmp_path, direct_only, context):
     names = ["panda-0", "panda-1"]
     seen = []
     actions = []
@@ -133,6 +135,10 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
     class Reviewer:
         rpc = NS(total={"totalTokens": 100}, limits={})
 
+        def isolated(self, *, single):
+            assert single and context != "default"
+            return nullcontext()
+
         def review_content(self, prompt, images, schema):
             if not images:
                 assert "validation failed" in prompt
@@ -163,7 +169,7 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
             assert len(fields[names[1]]["anyOf"]) == 4
             return dict(request_id="discard", steps=2, arms={})
 
-    args = NS(task="PassShoe", acg_wrist=False, r1_controller="tool_call", seed=1000,
+    args = NS(task="PassShoe", acg_wrist=False, r1_controller="tool_call", seed=1000, review_context=context,
               r1_port=40000, output=tmp_path, smoke=False)
     result = r1.run_r1(Env(), args, NS(append_data=lambda _: None), Reviewer(), limit=4)
     assert result["success"] and result["steps"] == len(actions) == 4

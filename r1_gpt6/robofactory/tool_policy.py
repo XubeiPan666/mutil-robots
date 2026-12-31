@@ -1,5 +1,6 @@
 """GPT acts directly or requests a single batch of arm-specific proposals before motion."""
 from collections import Counter
+from contextlib import nullcontext
 import json
 import time
 import uuid
@@ -8,7 +9,7 @@ import numpy as np
 
 from ..controller import write_json
 from ..kinematics import pose
-from . import adaptive, generate, tool_schema
+from . import adaptive, generate, review_context, tool_schema
 from .hybrid import Hybrid
 from .r1_tool import predict_robot_action
 from .tool_guidance import task_guidance
@@ -32,6 +33,9 @@ class ToolPolicy(Hybrid):
         self.outcomes = Counter()
         self.recovery_outcomes = Counter()
         self.recovering = False
+        self.context = "default"
+        self.execution_history = []
+        self.multi_rounds = self.mixed_rounds = self.arm_reviews = 0
 
     def _request(self, req, schema, validate):
         """Retry a malformed reply at the same observation, without repeating R1 inference."""
@@ -42,17 +46,22 @@ class ToolPolicy(Hybrid):
             try:
                 return raw, validate(raw)
             except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
-                write_json(self.folder / f"invalid_{label}_{attempt}.json", dict(error=str(exc), response=raw))
+                suffix = "_" + req["target_arm"] if label == "ARM_REVIEW" else ""
+                write_json(self.folder / f"invalid_{label}{suffix}_{attempt}.json", dict(error=str(exc), response=raw))
                 if attempt == 2:
                     raise
                 self.retries += 1
-                if label == "TOOL_REVIEW":
+                if label in ("TOOL_REVIEW", "ARM_REVIEW"):
                     self.review_retries += 1
                 elif label == "BLIND_EXECUTE":
                     self.blind_retries += 1
                 prompt = f"{label} validation failed: {exc}. Nothing executed. Correct the same response."
 
     def decide(self, session, args, folder, obs, state, steps, index):
+        self.context = getattr(args, "review_context", "default")
+        if self.context != "default":
+            self.calls_before = self.calls
+            self.wait_before = self.wait
         self.observe(folder, obs, steps, index)
         self.state["current_bases"] = {k: pose(a.base) for k, a in zip(self.names, self.arms)}
         cap = min(50, self.limit - steps)
@@ -89,7 +98,8 @@ class ToolPolicy(Hybrid):
         start = time.monotonic()
         chunk, preview, checkpoint = self.predict(
             session, args, obs, state, index, self.names, self.arms, skills)
-        if blind:
+        split = self.context != "default" and len(skills) >= 2
+        if blind or split:
             if chunk.shape != (50, len(self.names), 8):
                 raise ValueError("Expected 50 R1 action rows")
         elif force_all and (set(preview) != set(self.names) or any(len(v) != 50 for v in preview.values())):
@@ -103,10 +113,11 @@ class ToolPolicy(Hybrid):
         self.skills.update(skills.values())
         # Keep proposals in memory until the blind response is final. Never pass
         # the current prediction or a preview to the second request or its schema.
-        if blind:
-            self.unreviewed_batches += 1
+        if blind or split:
+            self.unreviewed_batches += int(blind)
             self.modes = {k: "raw_r1" if k in skills else "generate" for k in self.names}
-            self.responses.update(self.modes[k] for k in skills)
+            if blind:
+                self.responses.update(self.modes[k] for k in skills)
             if force_all:
                 self.requested = act["decision"]["steps"]
                 selected = chunk[:self.requested].copy()
@@ -121,18 +132,46 @@ class ToolPolicy(Hybrid):
                     lambda raw: tool_schema.blind_select(request, raw, chunk, self.arms))
                 write_json(folder / "blind.json", reply)
                 self.requested = reply["steps"]
+        if split:
+            requests = review_context.arm_requests(
+                self.state, skills, preview, self.requested, self.context, self.execution_history)
+            replies = {}
+            for name, request in requests.items():
+                i = self.names.index(name)
+                with self.reviewer.isolated():
+                    reply, (motion, correction) = self._request(
+                        request, review_context.arm_schema(request),
+                        lambda raw: review_context.select_arm(request, raw, chunk, self.arms))
+                selected[:, i] = motion
+                if correction is not None:
+                    self.corrections[i] = correction
+                replies[name] = reply
+                self.modes[name] = reply["arms"][name]["mode"]
+            for name in requests:
+                write_json(folder / f"review_request_{name}.json", requests[name])
+                write_json(folder / f"review_{name}.json", replies[name])
+            self.arm_reviews += len(requests)
+            self.multi_rounds += 1
+            modes = {self.modes[k] for k in skills}
+            self.mixed_rounds += int("student" in modes and len(modes) > 1)
+            self.responses.update(self.modes[k] for k in skills)
+            self.changed += int(modes != {"student"})
         # Save only actual proposals in the same order as the names in instructions.
         np.save(folder / "prediction.npy", chunk[:, [self.names.index(k) for k in skills]])
         write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills)))
-        if blind:
+        if blind or split:
             return selected
         request = dict(self.state, operation="TOOL_REVIEW", stage="plan_correct",
                        release_policy="adaptive", request_id=uuid.uuid4().hex,
                        instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)
+        isolated = self.context != "default"
+        if isolated:
+            request["execution_history"] = self.execution_history
         write_json(folder / "review_request.json", request)
-        reply, (selected, self.corrections) = self._request(
-            request, tool_schema.review_schema(request),
-            lambda raw: adaptive.select(request, raw, chunk, self.arms))
+        with self.reviewer.isolated(single=True) if isolated else nullcontext():
+            reply, (selected, self.corrections) = self._request(
+                request, tool_schema.review_schema(request),
+                lambda raw: adaptive.select(request, raw, chunk, self.arms))
         write_json(folder / "review.json", reply)
         self.requested = reply["steps"]
         self.modes = {k: reply["arms"][k]["mode"] for k in self.names}
@@ -158,14 +197,31 @@ class ToolPolicy(Hybrid):
         self.last_grip = record["issued_grippers"][-1]
         self.previous = dict(action_type=self.route, current_state=self.state["current_state"],
                              current_eef=self.state["current_eef"], execution=record)
+        if self.context != "default":
+            with (self.folder.parent / "decisions.jsonl").open("a", encoding="utf-8") as log:
+                print(json.dumps(dict(
+                    decision=self.state["step_id"], review_context=self.context,
+                    start=record["start"], stop=record["stop"], action_type=self.route,
+                    skills=self.prompts, modes=self.modes, requested=self.requested,
+                    executed_ticks=ticks, calls=self.calls - self.calls_before,
+                    wait_s=self.wait - self.wait_before, cumulative_tokens=self.reviewer.rpc.total,
+                )), file=log)
+            self.execution_history.append(dict(start=record["start"], stop=record["stop"],
+                                               instructions=self.prompts, action_type=self.route,
+                                               after=record["after"], grip=self.last_grip))
         np.save(self.folder / "selected.npy", np.stack(actions))
 
     def metrics(self, decisions, end):
         recovery = self.recovery_outcomes.copy()
         if self.recovering:
             recovery["episode_" + end] += 1
-        return dict(calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total,
-                    gpt_reviews=self.tool_calls - self.unreviewed_batches + self.review_retries,
+        extra = {}
+        if self.context != "default":
+            extra = dict(multi_candidate_rounds=self.multi_rounds, mixed_keep_change_rounds=self.mixed_rounds,
+                         arm_reviews=self.arm_reviews)
+        return dict(calls=self.calls, retries=self.retries, wait_s=self.wait, tokens=self.reviewer.rpc.total, **extra,
+                    gpt_reviews=(self.tool_calls - self.unreviewed_batches + self.review_retries
+                                 + self.arm_reviews - self.multi_rounds),
                     blind_requests=self.blind_calls + self.blind_retries, changed_decisions=self.changed,
                     direct_decisions=decisions - self.tool_calls, tool_calls=self.tool_calls,
                     direct_points=self.direct_points, direct_ticks=self.direct_ticks, tool_ticks=self.review_ticks,

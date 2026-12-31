@@ -44,12 +44,13 @@ instruction per arm from the public goal, robot measurements, RGB and previous e
 Use the task technique as guidance. head_camera_agentN corresponds to panda-N.
 On REVIEW assess the full 50-point proposal per arm. Keep the PLAN assignments this turn.
 """
-ACTION_RULES = """
+_DURATION_RULES = """
 Choose ONE shared steps count from 1 through prefix_cap. Each step is one control tick
 for all arms. Choose long prefixes for clear free motion, short ones to verify grasps,
 releases, obstacles or handoffs. Respect existing progress. Report visible reasons.
 Choose independently for each arm:
-student: execute the R1 prefix unchanged. Prefer this when aligned.
+"""
+ARM_RULES = """student: execute the R1 prefix unchanged. Prefer this when aligned.
 edit: ramp a world offset up to 0.05 m and 0.35 rad over correct_steps, optionally
 override gripper immediately. eef: track one absolute pose within the same limits
 from the current TCP with a fixed gripper for correct_steps. For either, correct_steps
@@ -66,6 +67,7 @@ bounded tracking (up to 2 cm, 0.1 rad and 0.05 rad/joint per tick). Reobserve af
 """
 
 
+ACTION_RULES = _DURATION_RULES + ARM_RULES
 INSTRUCTIONS = _INTRO + GATE_INSTRUCTION + ACTION_RULES
 
 

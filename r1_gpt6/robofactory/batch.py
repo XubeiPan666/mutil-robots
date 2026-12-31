@@ -62,6 +62,8 @@ def main():
         args.root /= "without_sd"
     if args.jar == "off":
         args.root /= "without_jar"
+    if args.review_context != "default":
+        args.root /= args.review_context
     if len(set(args.gpus)) != len(args.gpus):
         p.error("Duplicate devices")
     sizes = args.resolutions or [RESOLUTIONS[0]]
@@ -78,6 +80,15 @@ def main():
     tasks = queue.Queue()
     seeds = range(args.seed, args.seed + args.episodes)
     cases = args.case or [(name, seed) for seed in seeds for name in TASKS]
+    if args.review_context != "default":
+        from .rollout import EFFORT, MODEL, R1_CONFIG
+        manifest = dict(review_context=args.review_context, model=MODEL, effort=EFFORT, policy=R1_CONFIG,
+                        account="suger", cases=cases, controller=args.r1_controller, sd=args.sd, jar=args.jar,
+                        max_sim_steps=args.max_sim_steps, prefix=args.r1_prefix, cameras=camera_dir,
+                        resolutions=sizes, devices=args.gpus, workers_per_gpu=args.workers_per_gpu)
+        with tempfile.NamedTemporaryFile(mode="w", dir=parent, prefix="manifest-", suffix=".json",
+                                         delete=False) as stream:
+            json.dump(manifest, stream, indent=2)
     for name, seed in cases:
         for size, root in roots.items():
             if not list((root / str(seed) / name).glob("attempt-*/episode/metrics.json")):
@@ -110,6 +121,8 @@ def main():
                     cmd.extend(["--sd", "off"])
                 if args.jar == "off":
                     cmd.extend(["--jar", "off"])
+                if args.review_context != "default":
+                    cmd.extend(["--review-context", args.review_context])
                 if args.smoke:
                     cmd.append("--smoke")
                 if args.wrist_camera:

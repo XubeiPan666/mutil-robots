@@ -76,6 +76,20 @@ is bounded to 2 cm, 0.1 rad and 0.05 rad/joint per tick. No further tool call.
 """
 
 
+CONTEXT_INSTRUCTIONS = INSTRUCTIONS + _BLIND.replace(
+    "Their motion is hidden and will execute unchanged.",
+    "Their proposals are hidden. Lock timing and unassigned actions before isolated reviews.",
+)
+ARM_INSTRUCTIONS = _COMMON.replace("ACT and TOOL_REVIEW", "ARM_REVIEW") + """
+ARM_REVIEW: assess only target_arm. All roles and skill assignments are fixed.
+Use the supplied observation, executed history and visible 50-tick TCP proposals.
+Do not infer that an arm with an unseen proposal is stationary. Do not return
+commands for other arms. Echo the fixed steps exactly. One step is one joint
+control tick. Positions are world metres, quaternions wxyz, negative grip closes.
+Follow the assessment rules for target_arm only. Provide a concise reason.
+""" + GATE_INSTRUCTION + adaptive.ARM_RULES
+
+
 def instructions(sd, jar):
     if jar == "on":
         return ALL_ARM_INSTRUCTIONS if sd == "off" else INSTRUCTIONS

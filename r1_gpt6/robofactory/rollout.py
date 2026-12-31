@@ -29,6 +29,8 @@ def add_gpt_options(parser):
                         help="Selective delegation in tool_call. Off requires R1 on every arm.")
     parser.add_argument("--jar", choices=["on", "off"], default="on",
                         help="Joint action review. Off executes delegated actions unseen and unchanged.")
+    parser.add_argument("--review-context", choices=["default", "independent", "joint_context"],
+                        default="default", help="Candidate visibility for isolated per-arm reviews")
     cams = parser.add_mutually_exclusive_group()
     cams.add_argument("--wrist-camera", action="store_true", help="Original 90 degree hand camera")
     cams.add_argument("--acg-wrist", action="store_true", help="ACG 120 degree TCP camera on every arm")
@@ -36,6 +38,9 @@ def add_gpt_options(parser):
 
 
 def check_gpt_options(parser, args):
+    if args.review_context != "default" and (args.r1_controller != "tool_call"
+                                            or args.sd != "on" or args.jar != "on"):
+        parser.error("--review-context requires tool_call, --sd on and --jar on")
     if args.sd == "off" and args.r1_controller != "tool_call":
         parser.error("--sd off requires --r1-controller tool_call")
     if args.jar == "off" and args.r1_controller != "tool_call":
@@ -243,6 +248,9 @@ def main():
         meta["max_sim_steps"] = args.max_sim_steps
     if args.r1_controller == "tool_call":
         meta.update(selective_delegation=args.sd == "on", joint_action_review=args.jar == "on")
+        if args.review_context != "default":
+            meta.update(review_context=args.review_context, review_output="per_arm",
+                        joint_action_review=False, account="suger")
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     if dynamic:
@@ -284,7 +292,12 @@ def main():
             if args.r1_controller == "tool_call" and os.getenv("RF_CODEX_RECOVERY") == "1":
                 from .recovery import recovering
                 reviewer_type = recovering(CodexReviewer)
-            reviewer = reviewer_type(args.output, 600, factory=Meter, instructions=instructions)
+            if args.review_context != "default":
+                from .review_context import ReviewSessions
+                reviewer = ReviewSessions(args.output, reviewer_type, Meter,
+                                          WRIST_PROMPT if args.acg_wrist else "")
+            else:
+                reviewer = reviewer_type(args.output, 600, factory=Meter, instructions=instructions)
         elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
