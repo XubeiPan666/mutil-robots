@@ -4170,6 +4170,24 @@ _CONFIGS = [
     ),
 ]
 
+# Table 5 A1 reuses the atomic expert's transforms, statistics and initialization.
+_rf_v2 = next(c for c in _CONFIGS if c.name == "pi05_robofactory_r1_atomic_v2")
+_CONFIGS.append(
+    dataclasses.replace(
+        _rf_v2,
+        name="pi05_robofactory_r1_task_v2",
+        data=dataclasses.replace(
+            _rf_v2.data,
+            base_config=dataclasses.replace(
+                _rf_v2.data.base_config,
+                atomic_annotations="datasets/robofactory_r1_instructions_task_v2",
+            ),
+        ),
+        seed=42,
+        fsdp_devices=1,
+    )
+)
+
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}

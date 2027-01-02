@@ -93,8 +93,13 @@ def test_unrequested_arms_cannot_use_fake_candidates():
     assert set(adaptive.select(req, reply, chunk, names)[1]) == {0, 1}
 
 
+@pytest.mark.parametrize("task_level", [False, True])
 @pytest.mark.parametrize("direct_only", [False, True])
-def test_controller_loop(monkeypatch, tmp_path, direct_only):
+def test_controller_loop(monkeypatch, tmp_path, direct_only, task_level):
+    if task_level:
+        monkeypatch.setattr(serve_r1, "CONFIG", serve_r1.TASK_V2)
+        monkeypatch.setenv("RF_A1_CHECKPOINT", "29999")
+    original = {}
     names = ["panda-0", "panda-1"]
     seen = []
     actions = []
@@ -125,8 +130,12 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
         with np.load(io.BytesIO(data)) as payload:
             assert payload["arm_indices"].tolist() == [1]
             assert payload["cameras"].shape == (3, 240, 320, 3)
+            prompts = payload["prompts"].tolist()
+            assert prompts == [TASKS["PassShoe"][1] if task_level else original["panda-1"]]
+            assert ("task" in payload) == task_level
         return NS(raise_for_status=lambda: None, json=lambda: dict(
-            actions=np.ones((50, 1, 8)).tolist(), arm_indices=[1], checkpoint="29999"))
+            actions=np.ones((50, 1, 8)).tolist(), arm_indices=[1], checkpoint="29999",
+            config=serve_r1.CONFIG, expert_prompts=prompts))
 
     monkeypatch.setattr("requests.Session.post", post)
 
@@ -152,10 +161,12 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
                                 previous_outcome="progressing" if actions else "not_started",
                                 decision=dict(action_type="direct", points=[TCP * 2]))
                 assert req["previous"]["execution"]["executed_steps"] == 2
+                original[names[1]] = req["choices"][names[1]][0]
                 return dict(request_id=self.rid, previous_outcome="failed", reason="retry",
                             decision=dict(action_type="call_r1", skills={
                                 names[0]: None, names[1]: req["choices"][names[1]][0]}))
             assert len(actions) == 2 and req["prefix_cap"] == 2
+            assert req["instructions"] == original
             assert list(req["student_eef_trajectory"]) == [names[1]]
             assert len(req["student_eef_trajectory"][names[1]]) == 50
             fields = schema["properties"]["arms"]["properties"]
@@ -173,6 +184,9 @@ def test_controller_loop(monkeypatch, tmp_path, direct_only):
     assert result["tool_calls"] == result["r1_predictions"] == int(not direct_only)
     assert result["tool_after_failed_direct"] == int(not direct_only)
     if not direct_only:
+        tool = json.loads(next(tmp_path.rglob("tool.json")).read_text())
+        assert tool["gpt_instructions"] == original
+        assert tool["expert_prompts"] == ({"panda-1": TASKS["PassShoe"][1]} if task_level else original)
         assert result["recovery_outcomes"] == {"episode_success": 1}
         assert result["proposal_modes"] == {"student": 1}
         assert result["retries"] == 1

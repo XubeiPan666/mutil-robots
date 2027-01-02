@@ -8,7 +8,8 @@ import numpy as np
 
 from ..controller import write_json
 from ..kinematics import pose
-from . import adaptive, generate, tool_schema
+from . import adaptive, generate, serve_r1, tool_schema
+from .tasks import TASKS
 from .hybrid import Hybrid
 from .r1_tool import predict_robot_action
 from .tool_guidance import task_guidance
@@ -20,6 +21,7 @@ class ToolPolicy(Hybrid):
 
     def __init__(self, task, *args, task_spec=None, **kwargs):
         super().__init__(task, *args, task_spec=task_spec, **kwargs)
+        self.expert_goal = TASKS[task][1] if task_spec is None and serve_r1.CONFIG == serve_r1.TASK_V2 else None
         if task_spec is None:  # ACG supplies its own condition-specific task text.
             self.goal, self.technique = task_guidance(task)
         self.tool_calls = self.direct_points = self.direct_ticks = self.review_ticks = 0
@@ -75,9 +77,11 @@ class ToolPolicy(Hybrid):
             self.modes = dict.fromkeys(self.names, "direct")
             return self._direct(points)
 
+        # Keep the coordinator's skills in the review and history. Only the expert input changes.
+        prompts = dict.fromkeys(skills, self.expert_goal) if self.expert_goal else skills
         start = time.monotonic()
         chunk, preview, checkpoint = self.predict(
-            session, args, obs, state, index, self.names, self.arms, skills)
+            session, args, obs, state, index, self.names, self.arms, prompts)
         elapsed = time.monotonic() - start
         if self.checkpoint is not None and self.checkpoint != checkpoint:
             raise ValueError("R1 checkpoint changed within episode")
@@ -87,7 +91,8 @@ class ToolPolicy(Hybrid):
         self.skills.update(skills.values())
         # Save only actual proposals in the same order as the names in instructions.
         np.save(folder / "prediction.npy", chunk[:, [self.names.index(k) for k in skills]])
-        write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills)))
+        write_json(folder / "tool.json", dict(seconds=elapsed, checkpoint=checkpoint, arms=list(skills),
+                                               gpt_instructions=skills, expert_prompts=prompts))
         request = dict(self.state, operation="TOOL_REVIEW", stage="plan_correct",
                        release_policy="adaptive", request_id=uuid.uuid4().hex,
                        instructions=skills, prefix_cap=cap, student_eef_trajectory=preview)

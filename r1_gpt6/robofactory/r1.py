@@ -1,10 +1,11 @@
 """Closed-loop R1 rollout for the original RoboFactory simulator."""
 import io
+import os
 
 import numpy as np
 
 from ..controller import write_json
-from . import semantic, temporal
+from . import semantic, serve_r1, temporal
 from .phases import CONTROLLERS
 from .tasks import TASKS
 from .risk import CONTROLLER
@@ -32,11 +33,20 @@ def frames(obs, n):
 def infer(session, args, state, cameras, prompts, draw, *, arm_indices=None):
     payload = io.BytesIO()
     subset = {} if arm_indices is None else dict(arm_indices=arm_indices)
+    task_level = serve_r1.CONFIG == serve_r1.TASK_V2
+    if task_level:
+        serve_r1.validate_task_prompts(args.task, len(state), prompts)
+        subset["task"] = args.task
     np.savez(payload, states=state, cameras=cameras, prompts=prompts,
              seed=args.seed, decision=draw, **subset)
     response = session.post(f"http://127.0.0.1:{args.r1_port}/infer", data=payload.getvalue(), timeout=300)
     response.raise_for_status()
     result = response.json()
+    if task_level and (result.get("config") != serve_r1.TASK_V2 or result.get("expert_prompts") != prompts
+                       or result.get("checkpoint") != os.environ.get("RF_A1_CHECKPOINT") or not result.get("checkpoint")):
+        raise ValueError("A1 expert, checkpoint or task prompt mismatch")
+    if not task_level and result.get("config") == serve_r1.TASK_V2:
+        raise ValueError("Unexpected A1 response")
     chunk = np.asarray(result["actions"], dtype=np.float32)
     if arm_indices is not None and result.get("arm_indices") != arm_indices:
         raise ValueError("R1 response arm IDs do not match request")

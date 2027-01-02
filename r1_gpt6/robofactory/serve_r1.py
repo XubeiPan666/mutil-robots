@@ -6,11 +6,20 @@ from pathlib import Path
 
 import numpy as np
 
+from .tasks import TASKS
+
 V2 = "pi05_robofactory_r1_atomic_v2"
+TASK_V2 = "pi05_robofactory_r1_task_v2"
 SKILL_V3 = "pi05_robofactory_r1_skill_lora_atomic_v3"
 CONFIG = os.environ.get("RF_R1_CONFIG", V2)
-if CONFIG not in (V2, SKILL_V3):
+if CONFIG not in (V2, TASK_V2, SKILL_V3):
     raise ValueError(f"Unsupported RoboFactory R1 config: {CONFIG}")
+
+
+def validate_task_prompts(task, n, prompts):
+    count, goal = TASKS[task]
+    if count != n or not prompts or prompts != [goal] * len(prompts):
+        raise ValueError("Expected the training task goal for each delegated arm")
 
 
 def predict(policy, states, cameras, prompts, seed, decision, arm_indices=None):
@@ -49,7 +58,8 @@ def main():
     parser.add_argument("port_file", type=Path)
     args = parser.parse_args()
     checkpoint = args.checkpoint.resolve(strict=True)
-    if checkpoint.parent.parent.name in (V2, SKILL_V3) and checkpoint.parent.parent.name != CONFIG:
+    family = checkpoint.parent.parent.name
+    if (CONFIG == TASK_V2 or family in (V2, TASK_V2, SKILL_V3)) and family != CONFIG:
         parser.error("RF_R1_CONFIG does not match the checkpoint")
     policy = create_trained_policy(get_config(CONFIG), checkpoint)
     app = Flask(__name__)
@@ -59,9 +69,15 @@ def main():
     def infer():
         with np.load(io.BytesIO(request.data), allow_pickle=False) as data:
             indices = data["arm_indices"].tolist() if "arm_indices" in data else None
-            actions = predict(policy, data["states"], data["cameras"], data["prompts"],
+            prompts = data["prompts"].tolist()
+            if CONFIG == TASK_V2:
+                validate_task_prompts(data["task"].item(), len(data["states"]), prompts)
+            elif "task" in data:
+                raise ValueError("Task-level request reached the wrong expert")
+            actions = predict(policy, data["states"], data["cameras"], prompts,
                               int(data["seed"]), int(data["decision"]), indices)
-        return jsonify(actions=actions.tolist(), checkpoint=str(checkpoint), config=CONFIG, arm_indices=indices)
+        extra = dict(expert_prompts=prompts) if CONFIG == TASK_V2 else {}
+        return jsonify(actions=actions.tolist(), checkpoint=str(checkpoint), config=CONFIG, arm_indices=indices, **extra)
 
     serve_with_port_file(app, 0, args.port_file)
 

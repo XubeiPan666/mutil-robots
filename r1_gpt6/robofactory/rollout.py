@@ -1,5 +1,6 @@
 """Single seed rollout. Run from the original upstream RoboFactory checkout."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from ..upstream.transport import StdioAppServer
 from .generate import PROMPT, interpolate, schema, validate
 from .tasks import TASKS
 from .phases import CONTROLLERS
-from .serve_r1 import CONFIG as R1_CONFIG
+from .serve_r1 import CONFIG as R1_CONFIG, TASK_V2
 from . import risk, semantic, temporal
 from .uncertainty import CONTEXT, GATED, HYBRIDS, JOINT
 from .wrist_camera import WRIST_PROMPT, camera_names, sensor_variant
@@ -32,6 +33,10 @@ def add_gpt_options(parser):
 
 
 def check_gpt_options(parser, args):
+    if R1_CONFIG == TASK_V2 and (args.r1_controller != "tool_call" or not args.acg_wrist
+                                or args.max_sim_steps != 4000 or (MODEL, EFFORT) != ("gpt-6.2-sol", "high")
+                                or not os.getenv("RF_A1_CHECKPOINT")):
+        parser.error("A1 requires tool_call, ACG wrist views, 4000 steps, Sol High and a pinned checkpoint")
     if args.max_sim_steps is not None and args.max_sim_steps < 1:
         parser.error("--max-sim-steps must be positive")
     if args.r1_port is not None:
@@ -75,6 +80,33 @@ class Meter(StdioAppServer):
         if msg.get("method") == "account/rateLimits/updated":
             self.limits = params["rateLimits"]
         return msg
+
+
+class A1Meter(Meter):
+    """Pin the subscription and verify the standard tier before any model turn."""
+
+    def __init__(self, argv, workspace):
+        if (os.getenv("CODEX_HOME") != "/data6/pxb/codex-homes/suger" or not os.getenv("RF_ACCOUNT_DIGEST")
+                or os.getenv("OPENAI_API_KEY") or os.getenv("CODEX_API_KEY")):
+            raise RuntimeError("A1 requires the pinned suger subscription")
+        super().__init__(["/data6/pxb/codex-homes/bin/codex-suger", "-c", "features.fast_mode=false",
+                          *argv[1:]], workspace)
+
+    def request(self, method, params, timeout):
+        result = super().request(method, params, timeout)
+        if method == "account/read":
+            account = result.get("account") or {}
+            email = (account.get("email") or "").strip().lower()
+            if (account.get("type") != "chatgpt" or not email
+                    or hashlib.sha256(email.encode()).hexdigest() != os.environ["RF_ACCOUNT_DIGEST"]):
+                raise RuntimeError("Unexpected A1 account")
+            config = super().request("config/read", {"includeLayers": False}, timeout)["config"]
+            if (config.get("features", {}).get("fast_mode") is not False
+                    or config["service_tier"] not in (None, "default")):
+                raise RuntimeError("Expected standard speed")
+        if method == "thread/start" and result.get("serviceTier") not in (None, "default"):
+            raise RuntimeError("Unexpected service tier")
+        return result
 
 
 def device():
@@ -233,6 +265,9 @@ def main():
             meta.update(model=R1_CONFIG, effort=None, controller=args.r1_controller)
     if args.max_sim_steps is not None:
         meta["max_sim_steps"] = args.max_sim_steps
+    if R1_CONFIG == TASK_V2:
+        meta.update(account="suger", speed="standard", expert_input="task_goal",
+                    configured_checkpoint=os.environ["RF_A1_CHECKPOINT"])
     write_json(args.output / "run.json", meta)
     config = re.sub(r"(?<!^)(?=[A-Z])", "_", args.task).lower()
     if dynamic:
@@ -269,7 +304,8 @@ def main():
                 instructions += semantic.INSTRUCTIONS
             if args.r1_controller == temporal.CONTROLLER:
                 instructions += temporal.INSTRUCTIONS
-            reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
+            factory = A1Meter if R1_CONFIG == TASK_V2 else Meter
+            reviewer = CodexReviewer(args.output, 600, factory=factory, instructions=instructions)
         elif args.r1_port is None and not args.smoke:
             instructions = PROMPT + WRIST_PROMPT if meta["wrist_camera"] else PROMPT
             reviewer = CodexReviewer(args.output, 600, factory=Meter, instructions=instructions)
